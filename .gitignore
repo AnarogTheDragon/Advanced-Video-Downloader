@@ -1,0 +1,38 @@
+# Compiled binaries & build artifacts
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.pdb
+*.res
+build/
+obj/
+out/
+dist/
+release/
+
+# Legacy script & third-party runtime internals
+Download_Video.bat
+_internal/
+res/default-manifest.o
+
+# Personal configuration, runtime state & downloaded/temp folders
+*.ini
+config.ini
+history.ini
+Downloads/
+downloads/
+temp/
+
+# Release staging archives
+*.zip
+*.tar.gz
+
+# Editor / IDE & OS clutter
+.vscode/
+.vs/
+*.user
+Thumbs.db
+Desktop.ini
