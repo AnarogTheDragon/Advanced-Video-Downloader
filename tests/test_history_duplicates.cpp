@@ -1,10 +1,19 @@
+#undef NDEBUG
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <cassert>
 #include <iostream>
 #include <fstream>
+#include <thread>
+#include <vector>
 #include <windows.h>
 #include "../src/utils.h"
 #include "../src/queue_manager.h"
 #include "../src/config.h"
+#include "../src/external_ipc.h"
 
 int main() {
     std::wcout << L"Starting AVD Smart History, Config & Duplicate Tests...\n";
@@ -51,7 +60,9 @@ int main() {
     assert(Utils::IncrementAutoname(L"0") == L"1");
 
     // Sanitization
-    assert(Utils::SanitizeFilename(L"Invalid:<>*?\"|Name") == L"Invalid_Name");
+    assert(Utils::SanitizeFilename(L"Invalid:<>*?\"|Name") == L"Invalid_'_Name");
+    assert(Utils::SanitizeFilename(L"Post by @hyploom.bsky.social - Bluesky") == L"Post by @hyploom.bsky.social - Bluesky");
+    assert(Utils::SanitizeFilename(L"Clip (2026) - \"Best\" 'Take' _v1.2_") == L"Clip (2026) - 'Best' 'Take' _v1.2_");
     std::wcout << L"[PASS] Smart Autonaming logic\n";
 
     // 3. Test PathsEqual and Case-Insensitive Path Normalization
@@ -240,7 +251,7 @@ int main() {
         assert(rCom1.HasErrors());
 
         // But "Contact" or "Auxiliary" should NOT trigger false positive
-        auto rContact = Utils::InspectPathForWindowsBugs(L"C:\\Contact\\test.txt", false);
+        auto rContact = Utils::InspectPathForWindowsBugs(L"C:\\Contact\\test.exe", false);
         assert(!rContact.HasErrors());
 
         // 9e. MAX_PATH (> 240 chars for directory)
@@ -251,14 +262,13 @@ int main() {
         auto rLong = Utils::InspectPathForWindowsBugs(longDir, true);
         assert(rLong.HasErrors());
 
-        // 9f. Non-ASCII characters (e.g. Cyrillic/CJK)
+        // 9f. Non-ASCII characters (e.g. Cyrillic/CJK) and common symbols/folders are valid without nag warnings
         auto rCyrillic = Utils::InspectPathForWindowsBugs(L"C:\\Users\\Иван\\Downloads", true);
-        assert(rCyrillic.HasWarnings());
-        assert(!rCyrillic.HasErrors()); // Warning, not Error
+        assert(!rCyrillic.HasErrors() && !rCyrillic.HasWarnings());
 
-        // 9g. Shell hazard character '%'
-        auto rPercent = Utils::InspectPathForWindowsBugs(L"C:\\Downloads\\%20Folder", true);
-        assert(rPercent.HasWarnings());
+        // 9g. Common characters (%, &, (), -, _, ', spaces) in folder paths are allowed safely
+        auto rPercent = Utils::InspectPathForWindowsBugs(L"C:\\Downloads\\%20Folder (2026) - 'Clips' & _Temp_", true);
+        assert(!rPercent.HasErrors() && !rPercent.HasWarnings());
 
         // 9h. Illegal Win32 characters (< > | ? *)
         auto rIllegal = Utils::InspectPathForWindowsBugs(L"C:\\Downloads\\Bad?Folder", true);
@@ -317,6 +327,7 @@ int main() {
     {
         QueueManager qm;
         qm.Init(NULL, appDir);
+        qm.SetPaused(true); // Keep items in Queued state so Retry doesn't spawn external yt-dlp processes
 
         // Add 2 items
         int id1 = qm.AddItem(L"https://example.com/video1", L"video1", 0, appDir + L"\\Downloads");
@@ -352,40 +363,48 @@ int main() {
         std::wcout << L"[PASS] QueueManager Cancel, Retry, Delete operations (zero deadlocks)\n";
     }
 
-    // 12. Test Universal Basic Character Sanitization & Pre-Download Name Synchronization
+    // 12. Test Relaxed Windows-Safe Character Sanitization & Pre-Download Name Synchronization
     {
-        // Only a-z, A-Z, 0-9, . and _ are kept, all others collapsed into safe _
-        assert(Utils::SanitizeFilename(L"My Video 1.mp4") == L"My_Video_1.mp4");
-        assert(Utils::SanitizeFilename(L"Video: Part 1 [HD] (2026)") == L"Video_Part_1_HD_2026");
-        assert(Utils::SanitizeFilename(L"Special!@#$%^&*()_+Symbols") == L"Special_Symbols");
-        assert(Utils::SanitizeFilename(L"Spaces   and   Tabs\t\r\n") == L"Spaces_and_Tabs");
-        assert(Utils::SanitizeFilename(L"__test..name__") == L"test..name");
+        // Preserves common symbols (spaces, _, ., ', -, (), [], &, %, etc.), normalizes '"' -> '\'', replaces OS-illegal < > : / \ | ? * with '_'
+        assert(Utils::SanitizeFilename(L"My Video 1.mp4") == L"My Video 1.mp4");
+        assert(Utils::SanitizeFilename(L"Video: Part 1 [HD] (2026)") == L"Video_ Part 1 [HD] (2026)");
+        assert(Utils::SanitizeFilename(L"Special!@#$%^&*()_+Symbols") == L"Special!@#$%^&_()_+Symbols");
+        assert(Utils::SanitizeFilename(L"Spaces   and   Tabs\t\r\n") == L"Spaces and Tabs");
+        assert(Utils::SanitizeFilename(L"__test..name__") == L"__test..name__");
         assert(Utils::SanitizeFilename(L"CON") == L"_CON");
+        assert(Utils::SanitizeFilename(L"CON.mp4") == L"_CON.mp4");
+        assert(Utils::SanitizeFilename(L"???") == L"video1");
 
         // Verify pre-download name synchronization in QueueManager::AddItem
         QueueManager qm;
         qm.Init(NULL, appDir);
-        int itemId = qm.AddItem(L"https://example.com/test", L"Episode 1: Pilot [1080p]", 0, appDir + L"\\Downloads");
+        int itemId = qm.AddItem(L"https://example.com/test", L"Episode 1: Pilot [1080p] - \"Intro\"", 0, appDir + L"\\Downloads");
         assert(itemId > 0);
 
         auto itm = qm.GetItemById(itemId);
         assert(itm != nullptr);
         // Before download starts, customFilename, displayTitle, and finalFilename are already synchronized!
-        assert(itm->customFilename == L"Episode_1_Pilot_1080p");
-        assert(itm->displayTitle == L"Episode_1_Pilot_1080p");
-        assert(itm->finalFilename == L"Episode_1_Pilot_1080p");
+        assert(itm->customFilename == L"Episode 1_ Pilot [1080p] - 'Intro'");
+        assert(itm->displayTitle == L"Episode 1_ Pilot [1080p] - 'Intro'");
+        assert(itm->finalFilename == L"Episode 1_ Pilot [1080p] - 'Intro'");
 
-        std::wcout << L"[PASS] Universal Basic Character Sanitization & Pre-Download Name Sync\n";
+        std::wcout << L"[PASS] Relaxed Windows-Safe Character Sanitization & Pre-Download Name Sync\n";
     }
 
     // 13. Test Extension Extraction, URL Title Extraction, and QueueManager::RenameItem
     {
-        // A. Utils::GetFileExtension tests
+        // A. Utils::GetFileExtension, EnsureFileExtension, StripFileExtension tests
         assert(Utils::GetFileExtension(L"htez6.mp4") == L".mp4");
         assert(Utils::GetFileExtension(L"C:\\Downloads\\video.mkv") == L".mkv");
         assert(Utils::GetFileExtension(L"no_extension") == L"");
         assert(Utils::GetFileExtension(L"C:\\folder.with.dot\\video") == L"");
         assert(Utils::GetFileExtension(L"archive.tar.gz") == L".gz");
+        assert(Utils::EnsureFileExtension(L"Post by @hyploom.bsky.social - Bluesky", L".mp4") == L"Post by @hyploom.bsky.social - Bluesky.mp4");
+        assert(Utils::EnsureFileExtension(L"Post by @hyploom.bsky.social - Bluesky.mp4", L".mp4") == L"Post by @hyploom.bsky.social - Bluesky.mp4");
+        assert(Utils::StripFileExtension(L"Post by @hyploom.bsky.social - Bluesky", L".mp4") == L"Post by @hyploom.bsky.social - Bluesky");
+        assert(Utils::StripFileExtension(L"Post by @hyploom.bsky.social - Bluesky.mp4", L".mp4") == L"Post by @hyploom.bsky.social - Bluesky");
+        assert(Utils::IsKnownMediaExtension(L".mp4"));
+        assert(!Utils::IsKnownMediaExtension(L".social - Bluesky"));
 
         // B. Utils::ExtractCleanTitleFromUrl tests (direct HLS, CDN tokens, manifest stripping)
         std::wstring rawUrl = L"https://voidfralom.org/1d99ddd9b8b95b73a813d9c4f9e0a010:2026110908:83210fb1-d303-4ee6-8ad9-ed78ef7b3db9/1/1/2/6/8/4/3/htez6.mp4:hls:manifest.m3u8";
@@ -425,13 +444,20 @@ int main() {
         assert(Utils::FileExists(testDir + L"\\renamed_video.mp4"));
         assert(!Utils::FileExists(dummyFile));
 
+        // Test 2b: Rename with dots and symbols in title -> MUST keep dots AND preserve .mp4!
+        ok = qm.RenameItem(itemId, L"Post by @hyploom.bsky.social - Bluesky", &err);
+        assert(ok);
+        assert(itm->finalFilename == L"Post by @hyploom.bsky.social - Bluesky.mp4");
+        assert(itm->displayTitle == L"Post by @hyploom.bsky.social - Bluesky.mp4");
+        assert(Utils::FileExists(testDir + L"\\Post by @hyploom.bsky.social - Bluesky.mp4"));
+
         // Test 2: Rename with typing .mp4 extension -> does NOT produce .mp4.mp4!
         ok = qm.RenameItem(itemId, L"second_name.mp4", &err);
         assert(ok);
         assert(itm->finalFilename == L"second_name.mp4");
         assert(itm->displayTitle == L"second_name.mp4");
         assert(Utils::FileExists(testDir + L"\\second_name.mp4"));
-        assert(!Utils::FileExists(testDir + L"\\renamed_video.mp4"));
+        assert(!Utils::FileExists(testDir + L"\\Post by @hyploom.bsky.social - Bluesky.mp4"));
 
         // Test 3: Rename to same name -> succeeds immediately
         ok = qm.RenameItem(itemId, L"second_name", &err);
@@ -511,6 +537,301 @@ int main() {
         std::wcout << L"[PASS] ConfigManager QueuePaused INI serialization and recovery\n";
     }
 
-    std::wcout << L"\nALL 15 UNIT TESTS PASSED SUCCESSFULLY!\n";
+    // 16. Test Bluesky & generic stream URL title extraction + case-sensitive URL equality
+    {
+        std::wstring bsky1 = L"https://video.bsky.app/watch/did%3Aplc%3Adjknmgmameo3sugflywbv4wx/bafkreif3cif4cgszi2wsjwtmvvjxwhjuxlypec3rijhj4tlxiarvdzehym/720p/video.m3u8?session_id=dcjshpc3v7jc739hutrg";
+        std::wstring bsky2 = L"https://video.bsky.app/watch/did%3Aplc%3A3jmyqbquspsba6redhurc3b7/bafkreidoujqa4clzsq34v27gvkgp7mpghgpz66cm5rol6rntrbi2z3rbaq/720p/video.m3u8?session_id=dciorp6919hc73d7s1ag";
+
+        std::wstring title1 = Utils::ExtractCleanTitleFromUrl(bsky1);
+        std::wstring title2 = Utils::ExtractCleanTitleFromUrl(bsky2);
+        assert(title1 == L"bafkreif3cif4cgszi2wsjwtmvvjxwhjuxlypec3rijhj4tlxiarvdzehym");
+        assert(title2 == L"bafkreidoujqa4clzsq34v27gvkgp7mpghgpz66cm5rol6rntrbi2z3rbaq");
+        assert(title1 != title2);
+        assert(title1 != L"video" && title1 != L"720p");
+
+        // Generic stream URLs with no unique path segments must NOT return "video", "720p", hostname, or scheme
+        assert(Utils::ExtractCleanTitleFromUrl(L"https://cdn.example.com/720p/video.m3u8") == L"");
+        assert(Utils::ExtractCleanTitleFromUrl(L"https://cdn.example.com/video.mp4") == L"");
+        assert(Utils::ExtractCleanTitleFromUrl(L"https://cdn.example.com/1080p/master.m3u8") == L"");
+
+        // Path case sensitivity preserved while authority (scheme + host) remains case-insensitive
+        assert(Utils::IsSameUrl(L"https://youtu.be/AbCdEf", L"HTTPS://YOUTU.BE/AbCdEf"));
+        assert(!Utils::IsSameUrl(L"https://youtu.be/AbCdEf", L"https://youtu.be/abcdef"));
+
+        std::wcout << L"[PASS] Bluesky/generic stream title extraction & RFC URL equality\n";
+    }
+
+    // 17. Test MoveFileWithoutOverwrite collision protection & concurrent move thread-safety
+    {
+        QueueManager qm;
+        qm.Init(NULL, appDir);
+
+        std::wstring stageDir = appDir + L"\\tests\\stage_collision";
+        std::wstring saveDir = appDir + L"\\tests\\save_collision";
+        Utils::EnsureDirectoryExists(stageDir);
+        Utils::EnsureDirectoryExists(saveDir);
+
+        auto writePayload = [](const std::wstring& path, const std::string& content) {
+            std::ofstream f(path.c_str(), std::ios::binary | std::ios::trunc);
+            f << content;
+            f.close();
+        };
+        auto readPayload = [](const std::wstring& path) -> std::string {
+            std::ifstream f(path.c_str(), std::ios::binary);
+            std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            return s;
+        };
+
+        // Clean any leftover files in saveDir first
+        for (const auto& name : { L"video.mp4", L"video (1).mp4", L"video (2).mp4",
+                                  L"concurrent.mp4", L"concurrent (1).mp4", L"concurrent (2).mp4", L"concurrent (3).mp4",
+                                  L"_CON.mp4", L"dir_block (1).mp4" }) {
+            DeleteFileW((saveDir + L"\\" + name).c_str());
+        }
+        RemoveDirectoryW((saveDir + L"\\dir_block.mp4").c_str());
+
+        // Pre-existing file MUST never be overwritten
+        writePayload(saveDir + L"\\video.mp4", "ORIGINAL_VIDEO_1");
+
+        std::wstring src2 = stageDir + L"\\video.mp4";
+        writePayload(src2, "SECOND_VIDEO_2");
+        std::wstring outPath2, outName2;
+        assert(qm.MoveFileWithoutOverwrite(src2, saveDir, L"video.mp4", 1, outPath2, outName2));
+        assert(outName2 == L"video (1).mp4");
+        assert(readPayload(saveDir + L"\\video.mp4") == "ORIGINAL_VIDEO_1");
+        assert(readPayload(outPath2) == "SECOND_VIDEO_2");
+        assert(!Utils::FileExists(src2));
+
+        // Third collision -> video (2).mp4
+        std::wstring src3 = stageDir + L"\\video.mp4";
+        writePayload(src3, "THIRD_VIDEO_3");
+        std::wstring outPath3, outName3;
+        assert(qm.MoveFileWithoutOverwrite(src3, saveDir, L"video.mp4", 2, outPath3, outName3));
+        assert(outName3 == L"video (2).mp4");
+        assert(readPayload(outPath3) == "THIRD_VIDEO_3");
+
+        // Directory with colliding name must not be overwritten or cause failure
+        CreateDirectoryW((saveDir + L"\\dir_block.mp4").c_str(), NULL);
+        std::wstring srcDirBlock = stageDir + L"\\dir_block.mp4";
+        writePayload(srcDirBlock, "DIR_BLOCK_DATA");
+        std::wstring outPathDir, outNameDir;
+        assert(qm.MoveFileWithoutOverwrite(srcDirBlock, saveDir, L"dir_block.mp4", 3, outPathDir, outNameDir));
+        assert(outNameDir == L"dir_block (1).mp4");
+        assert(readPayload(outPathDir) == "DIR_BLOCK_DATA");
+
+        // Dotted preferred filename without explicit extension MUST preserve source .mp4 extension
+        std::wstring srcDot1 = stageDir + L"\\media_00001.mp4";
+        writePayload(srcDot1, "DOT_VIDEO_1");
+        std::wstring outDotPath1, outDotName1;
+        assert(qm.MoveFileWithoutOverwrite(srcDot1, saveDir, L"Post by @hyploom.bsky.social - Bluesky", 5, outDotPath1, outDotName1));
+        assert(outDotName1 == L"Post by @hyploom.bsky.social - Bluesky.mp4");
+        assert(Utils::FileExists(saveDir + L"\\Post by @hyploom.bsky.social - Bluesky.mp4"));
+
+        std::wstring srcDot2 = stageDir + L"\\media_00002.mp4";
+        writePayload(srcDot2, "DOT_VIDEO_2");
+        std::wstring outDotPath2, outDotName2;
+        assert(qm.MoveFileWithoutOverwrite(srcDot2, saveDir, L"Post by @hyploom.bsky.social - Bluesky", 6, outDotPath2, outDotName2));
+        assert(outDotName2 == L"Post by @hyploom.bsky.social - Bluesky (1).mp4");
+        assert(readPayload(outDotPath1) == "DOT_VIDEO_1");
+        assert(readPayload(outDotPath2) == "DOT_VIDEO_2");
+
+        // Reserved DOS name protection
+        std::wstring srcCon = stageDir + L"\\staging_con.mp4";
+        writePayload(srcCon, "DOS_SAFE");
+        std::wstring outPathCon, outNameCon;
+        assert(qm.MoveFileWithoutOverwrite(srcCon, saveDir, L"CON.mp4", 4, outPathCon, outNameCon));
+        assert(outNameCon == L"_CON.mp4");
+
+        // Concurrent collision test (4 parallel workers saving "concurrent.mp4" simultaneously)
+        std::vector<std::thread> workers;
+        std::vector<std::wstring> outNames(4);
+        std::vector<bool> okFlags(4, false);
+        for (int t = 0; t < 4; ++t) {
+            std::wstring sPath = stageDir + L"\\c_" + std::to_wstring(t) + L".mp4";
+            writePayload(sPath, "WORKER_" + std::to_string(t));
+            workers.emplace_back([&, t, sPath]() {
+                std::wstring op;
+                okFlags[t] = qm.MoveFileWithoutOverwrite(sPath, saveDir, L"concurrent.mp4", 10 + t, op, outNames[t]);
+            });
+        }
+        for (auto& w : workers) w.join();
+
+        for (int t = 0; t < 4; ++t) {
+            assert(okFlags[t]);
+        }
+        assert(Utils::FileExists(saveDir + L"\\concurrent.mp4"));
+        assert(Utils::FileExists(saveDir + L"\\concurrent (1).mp4"));
+        assert(Utils::FileExists(saveDir + L"\\concurrent (2).mp4"));
+        assert(Utils::FileExists(saveDir + L"\\concurrent (3).mp4"));
+
+        // Cleanup temporary test directories
+        for (const auto& name : { L"video.mp4", L"video (1).mp4", L"video (2).mp4",
+                                  L"concurrent.mp4", L"concurrent (1).mp4", L"concurrent (2).mp4", L"concurrent (3).mp4",
+                                  L"Post by @hyploom.bsky.social - Bluesky.mp4",
+                                  L"Post by @hyploom.bsky.social - Bluesky (1).mp4",
+                                  L"_CON.mp4", L"dir_block (1).mp4" }) {
+            DeleteFileW((saveDir + L"\\" + name).c_str());
+        }
+        RemoveDirectoryW((saveDir + L"\\dir_block.mp4").c_str());
+        RemoveDirectoryW(saveDir.c_str());
+        RemoveDirectoryW(stageDir.c_str());
+
+        std::wcout << L"[PASS] Collision-free file saving & concurrent non-overwrite guarantees\n";
+    }
+
+    // 18. Test ExternalIPC parsers (avd://, CLI, JSON) and live loopback ExternalHttpServer
+    {
+        // A. avd:// URI parsing
+        ExternalDownloadRequest uriReq;
+        assert(ExternalIPC::ParseAvdUri(
+            L"avd://download?url=https%3A%2F%2Fvideo.bsky.app%2Fwatch%2Fcid%2F720p%2Fvideo.m3u8%3Fsession%3D1&title=My%20Clip&format=mp4&referer=https%3A%2F%2Fbsky.app%2F",
+            uriReq));
+        assert(uriReq.url == L"https://video.bsky.app/watch/cid/720p/video.m3u8?session=1");
+        assert(uriReq.title == L"My Clip");
+        assert(uriReq.formatCode == 1);
+        assert(uriReq.referer == L"https://bsky.app/");
+
+        // Browser-normalized trailing slash after host/action
+        ExternalDownloadRequest slashReq;
+        assert(ExternalIPC::ParseAvdUri(L"avd://download/?url=https%3A%2F%2Fexample.com%2Fv.m3u8&format=mp3", slashReq));
+        assert(slashReq.url == L"https://example.com/v.m3u8");
+        assert(slashReq.formatCode == 2);
+
+        // Reject unsafe non-http(s) schemes
+        ExternalDownloadRequest badReq;
+        assert(!ExternalIPC::ParseAvdUri(L"avd://download?url=javascript:alert(1)", badReq));
+        assert(!ExternalIPC::ParseAvdUri(L"avd://download?url=file:///C:/Windows/win.ini", badReq));
+
+        // B. CLI arg parsing
+        std::vector<ExternalDownloadRequest> cliReqs;
+        bool unreg = false;
+        assert(ExternalIPC::ParseExternalArgs(
+            { L"--url", L"https://youtube.com/watch?v=dQw4w9WgXcQ", L"--title", L"Demo", L"--format", L"auto", L"--referer", L"https://youtube.com/" },
+            cliReqs, unreg));
+        assert(!unreg);
+        assert(cliReqs.size() == 1);
+        assert(cliReqs[0].url == L"https://youtube.com/watch?v=dQw4w9WgXcQ");
+        assert(cliReqs[0].title == L"Demo");
+        assert(cliReqs[0].formatCode == 0);
+
+        // C. JSON batch + round-trip serialization
+        std::string serialized = ExternalIPC::SerializeRequestsJson(cliReqs);
+        std::vector<ExternalDownloadRequest> parsedJson;
+        assert(ExternalIPC::ParseDownloadJson(serialized, parsedJson));
+        assert(parsedJson.size() == 1);
+        assert(parsedJson[0].url == L"https://youtube.com/watch?v=dQw4w9WgXcQ");
+        assert(parsedJson[0].title == L"Demo");
+
+        // D. Live loopback HTTP server round-trip & security origin check
+        QueueManager qm;
+        qm.Init(NULL, appDir);
+        qm.SetPaused(true);
+
+        struct HttpTestCtx {
+            ExternalHttpServer* pSrv = nullptr;
+            QueueManager* pQm = nullptr;
+            std::wstring saveDir;
+        };
+
+        const wchar_t TEST_WND_CLS[] = L"AVD_HttpTestSink";
+        WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+        wc.lpfnWndProc = [](HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (msg == WM_AVD_EXTERNAL_ADD) {
+                HttpTestCtx* ctx = (HttpTestCtx*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+                if (ctx && ctx->pSrv && ctx->pQm) {
+                    auto task = ctx->pSrv->TakePendingTask((uint64_t)wParam);
+                    if (task) {
+                        int added = 0;
+                        for (const auto& r : task->requests) {
+                            ctx->pQm->AddItem(r.url, r.title, r.formatCode < 0 ? 0 : r.formatCode, ctx->saveDir, r.referer);
+                            added++;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(task->mutex);
+                            task->result.queuedCount = added;
+                            task->result.paused = ctx->pQm->IsPaused();
+                            task->completed = true;
+                        }
+                        task->cv.notify_one();
+                    }
+                }
+                return 0;
+            }
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        };
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = TEST_WND_CLS;
+        RegisterClassExW(&wc);
+
+        HWND hSink = CreateWindowExW(0, TEST_WND_CLS, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+        assert(hSink != NULL);
+
+        ExternalHttpServer srv;
+        HttpTestCtx ctx{ &srv, &qm, appDir + L"\\Downloads" };
+        SetWindowLongPtrW(hSink, GWLP_USERDATA, (LONG_PTR)&ctx);
+
+        const unsigned short testPort = 45899;
+        assert(srv.Start(hSink, &qm, testPort));
+
+        // Message pump running briefly on a dedicated test check
+        std::atomic<bool> pumpStop{false};
+        std::thread clientThread([&]() {
+            auto sendRawHttp = [&](const std::string& raw) -> std::string {
+                SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                assert(c != INVALID_SOCKET);
+                sockaddr_in sa = { 0 };
+                sa.sin_family = AF_INET;
+                sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sa.sin_port = htons(testPort);
+                assert(connect(c, (sockaddr*)&sa, sizeof(sa)) == 0);
+                send(c, raw.data(), (int)raw.size(), 0);
+                std::string resp;
+                char rbuf[4096];
+                int n = 0;
+                while ((n = recv(c, rbuf, sizeof(rbuf), 0)) > 0) {
+                    resp.append(rbuf, n);
+                }
+                closesocket(c);
+                return resp;
+            };
+
+            // 1) /ping check
+            std::string pingResp = sendRawHttp("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            assert(pingResp.find("200 OK") != std::string::npos);
+            assert(pingResp.find("\"app\":\"AVD\"") != std::string::npos);
+
+            // 2) External untrusted web Origin must receive 403 Forbidden
+            std::string evilResp = sendRawHttp("POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"url\":\"https://example.com/x\"}");
+            assert(evilResp.find("403 Forbidden") != std::string::npos);
+
+            // 3) Chrome extension Origin /download succeeds and queues item
+            std::string body = "{\"url\":\"https://video.bsky.app/watch/did/bafkreitest123/720p/video.m3u8\",\"title\":\"ExtClip\",\"format\":\"mp4\"}";
+            std::string extReq = "POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdefghijklmnop\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            std::string okResp = sendRawHttp(extReq);
+            assert(okResp.find("200 OK") != std::string::npos);
+            assert(okResp.find("\"queued\":1") != std::string::npos);
+
+            pumpStop = true;
+            PostMessageW(hSink, WM_NULL, 0, 0);
+        });
+
+        MSG m;
+        while (!pumpStop.load() && GetMessageW(&m, NULL, 0, 0)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        clientThread.join();
+        srv.Stop();
+        DestroyWindow(hSink);
+        UnregisterClassW(TEST_WND_CLS, wc.hInstance);
+
+        int act = 0, q = 0, cmp = 0;
+        qm.GetCounts(act, q, cmp);
+        assert(q == 1);
+
+        std::wcout << L"[PASS] ExternalIPC parsers & live loopback HTTP bridge (ping, origin guard, queue)\n";
+    }
+
+    std::wcout << L"\nALL 18 UNIT TESTS PASSED SUCCESSFULLY!\n";
     return 0;
 }

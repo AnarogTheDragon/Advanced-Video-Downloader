@@ -6,13 +6,14 @@ Instructions and non-negotiable operational invariants for AI coding agents work
 
 AVD is an ultra-fast, zero-bloat, portable native Windows 10/11 application acting as a GUI frontend for `yt-dlp.exe`, `deno.exe`, and `ffmpeg.exe`. Built with modern C++17 and native Win32/GDI APIs with zero runtime dependencies.
 * **Footprint**: ~18.5MB working RAM, 0% idle CPU usage.
-* **Portability**: Pure portable app. Zero Windows Registry writes, zero `%TEMP%` littering, zero background periodic disk logging. Configuration and download history persist strictly to local `config.ini` and `history.ini`.
+* **Portability**: Pure portable app. Zero `%TEMP%` littering and zero background periodic disk logging. Configuration and download history persist strictly to local `config.ini` and `history.ini`. Only the per-user browser protocol key `HKEY_CURRENT_USER\Software\Classes\avd` (`avd://`) is maintained on startup (`HKCU` only, no Admin rights, removable via `--unregister-protocol`).
 
 ## 2. Repository & Subsystem Map
 
 | Subsystem / File | Role & Primary Symbols |
 | :--- | :--- |
-| `src/main.cpp` | `WinMain`, `MainWndProc`, message loop (`GetMessageW`), toolbar dispatch, drag-and-drop. |
+| `src/main.cpp` | `WinMain`, `MainWndProc`, message loop (`GetMessageW`), single-instance forwarding, drag-and-drop. |
+| `src/external_ipc.cpp` | `ExternalHttpServer` (`127.0.0.1:45890`), `avd://` URI & JSON parser, HKCU protocol registration. |
 | `src/card_list_view.cpp` | Custom control `AVD_CardListView`, double-buffered GDI painting, `CardListView::ComputeButtonRects`. |
 | `src/queue_manager.cpp` | `QueueManager`, concurrency slots `[1, 8]`, `WorkerThread` pipe loop, cancellation via `taskkill`. |
 | `src/dep_checker.cpp` | `DepChecker`, asynchronous local binary resolution, unauthenticated GitHub API (WinHTTP). |

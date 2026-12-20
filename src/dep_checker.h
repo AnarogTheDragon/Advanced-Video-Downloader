@@ -57,6 +57,7 @@ public:
     void StartCheckAsync(bool allowOnline = false, HWND hExtraNotifyWnd = NULL);
     void StartCheckSingleAsync(int ctlId, HWND hNotifyWnd = NULL);
 
+    DepItem GetAvd();
     DepItem GetYtDlp();
     DepItem GetDeno();
     DepItem GetFFmpeg();
@@ -76,12 +77,14 @@ public:
     static std::string FetchGitHubLatestTag(const std::wstring& repo);
     static std::wstring RunProcessGetOutput(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs = 3000, bool firstLineOnly = true, int* pExitCode = nullptr, const std::wstring& appDir = L"");
 
+    void CheckOnlineAvd();
     void CheckOnlineYtDlp();
     void CheckOnlineDeno();
     void CheckOnlineFFmpeg();
 
 private:
     void CheckLocalAll();
+    void CheckLocalAvd();
     void CheckLocalYtDlp();
     void CheckLocalDeno();
     void CheckLocalFFmpeg();
@@ -92,12 +95,14 @@ private:
     std::wstring m_appDir;
 
     std::mutex m_mutex;
+    DepItem m_avd;
     DepItem m_ytDlp;
     DepItem m_deno;
     DepItem m_ffmpeg;
     std::wstring m_lastUpdateOutput;
-    bool m_isChecking = false;
-    bool m_isUpdating = false;
+    std::atomic<bool> m_isChecking{false};
+    std::atomic<bool> m_isUpdating{false};
+    std::atomic<bool> m_isCheckingAvd{false};
     std::atomic<bool> m_isCheckingYtDlp{false};
     std::atomic<bool> m_isCheckingDeno{false};
     std::atomic<bool> m_isCheckingFFmpeg{false};

@@ -66,8 +66,8 @@ if %errorlevel% neq 0 (
 )
 
 g++ -O2 -std=c++17 -mwindows -static -static-libgcc -static-libstdc++ -s ^
-    src/main.cpp src/dialogs.cpp src/queue_manager.cpp src/card_list_view.cpp src/dep_checker.cpp src/config.cpp src/utils.cpp obj/resource.o ^
-    -lcomctl32 -lshlwapi -lshell32 -lole32 -luuid -lcomdlg32 -lwinhttp ^
+    src/main.cpp src/dialogs.cpp src/queue_manager.cpp src/card_list_view.cpp src/dep_checker.cpp src/config.cpp src/utils.cpp src/external_ipc.cpp obj/resource.o ^
+    -lcomctl32 -lshlwapi -lshell32 -lole32 -luuid -lcomdlg32 -lwinhttp -lws2_32 ^
     -o AVD.exe
 
 if %errorlevel% neq 0 (

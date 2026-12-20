@@ -45,21 +45,216 @@ void QueueManager::Init(HWND notifyHwnd, const std::wstring& appDir) {
     CleanOrphanedTempFiles();
 }
 
-void QueueManager::CleanOrphanedTempFiles() {
-    // Clean up partial downloads or leftover temp files in app temp folder
-    std::wstring tempDir = m_appDir + L"\\temp";
-    std::wstring searchPattern = tempDir + L"\\*.*";
+void QueueManager::CleanJobTempDir(const std::wstring& jobDir) {
+    if (jobDir.empty() || !Utils::DirectoryExists(jobDir)) return;
+
+    std::wstring searchPattern = jobDir + L"\\*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
     if (hFind != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                std::wstring filePath = tempDir + L"\\" + fd.cFileName;
-                DeleteFileW(filePath.c_str());
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            std::wstring entryPath = jobDir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                CleanJobTempDir(entryPath);
+            } else {
+                SetFileAttributesW(entryPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(entryPath.c_str());
             }
         } while (FindNextFileW(hFind, &fd));
         FindClose(hFind);
     }
+    RemoveDirectoryW(jobDir.c_str());
+}
+
+void QueueManager::CleanOrphanedTempFiles() {
+    // Clean up partial downloads or leftover job folders in app temp folder (preserve temp\deno cache)
+    std::wstring tempDir = m_appDir + L"\\temp";
+    std::wstring searchPattern = tempDir + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            std::wstring entryPath = tempDir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (_wcsnicmp(fd.cFileName, L"job_", 4) == 0) {
+                    CleanJobTempDir(entryPath);
+                }
+            } else {
+                DeleteFileW(entryPath.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+}
+
+bool QueueManager::IsPathOwnedOrReservedLocked(const std::wstring& candidatePath, int excludeItemId) const {
+    for (const auto& r : m_reservedDestPaths) {
+        if (_wcsicmp(r.c_str(), candidatePath.c_str()) == 0) {
+            return true;
+        }
+    }
+    for (const auto& item : m_items) {
+        if (item->id != excludeItemId && !item->fullPath.empty()) {
+            if (_wcsicmp(item->fullPath.c_str(), candidatePath.c_str()) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool QueueManager::MoveFileWithoutOverwrite(const std::wstring& sourcePath, const std::wstring& saveDir, const std::wstring& preferredFilename, int itemId, std::wstring& outFinalPath, std::wstring& outFinalName, DWORD* outSysError) {
+    outFinalPath.clear();
+    outFinalName.clear();
+    if (outSysError) *outSysError = 0;
+
+    if (sourcePath.empty() || !Utils::FileExists(sourcePath)) {
+        if (outSysError) *outSysError = ERROR_FILE_NOT_FOUND;
+        return false;
+    }
+
+    std::wstring cleanSaveDir = saveDir;
+    while (!cleanSaveDir.empty() && (cleanSaveDir.back() == L'\\' || cleanSaveDir.back() == L'/')) {
+        cleanSaveDir.pop_back();
+    }
+    if (cleanSaveDir.empty()) {
+        cleanSaveDir = Utils::GetParentDir(sourcePath);
+    }
+    Utils::EnsureDirectoryExists(cleanSaveDir);
+
+    std::wstring cleanName = Utils::GetFilenameFromPath(preferredFilename);
+    // Strip temporary .part/.ytdl extensions if somehow present
+    if (cleanName.length() > 5 &&
+        (_wcsicmp(cleanName.substr(cleanName.length() - 5).c_str(), L".part") == 0 ||
+         _wcsicmp(cleanName.substr(cleanName.length() - 5).c_str(), L".ytdl") == 0)) {
+        cleanName = cleanName.substr(0, cleanName.length() - 5);
+    }
+
+    // Normalize any OS-illegal filename characters while keeping common symbols intact
+    for (wchar_t& ch : cleanName) {
+        if (ch == L'\"') {
+            ch = L'\'';
+        } else if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' ||
+                   ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
+            ch = L'_';
+        }
+    }
+
+    // Preserve source container extension so dotted titles never lose their format extension
+    std::wstring srcExt = Utils::GetFileExtension(Utils::GetFilenameFromPath(sourcePath));
+    if (!srcExt.empty() &&
+        (_wcsicmp(srcExt.c_str(), L".part") == 0 ||
+         _wcsicmp(srcExt.c_str(), L".ytdl") == 0 ||
+         _wcsicmp(srcExt.c_str(), L".tmp") == 0)) {
+        srcExt.clear();
+    }
+
+    std::wstring ext;
+    std::wstring stem;
+    if (!srcExt.empty()) {
+        cleanName = Utils::EnsureFileExtension(cleanName, srcExt);
+        ext = srcExt;
+        stem = Utils::StripFileExtension(cleanName, ext);
+    } else {
+        ext = Utils::GetFileExtension(cleanName);
+        stem = (!ext.empty() && cleanName.length() > ext.length())
+               ? cleanName.substr(0, cleanName.length() - ext.length())
+               : cleanName;
+    }
+    stem = Utils::Trim(stem);
+    while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' ')) {
+        stem.pop_back();
+    }
+    if (stem.empty()) {
+        stem = L"video";
+    }
+
+    // Prefix reserved Windows DOS device names
+    std::wstring upperStem = stem;
+    for (auto& c : upperStem) c = towupper(c);
+    const wchar_t* reserved[] = {
+        L"CON", L"PRN", L"AUX", L"NUL",
+        L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7", L"COM8", L"COM9",
+        L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"
+    };
+    for (const wchar_t* res : reserved) {
+        if (upperStem == res) {
+            stem = L"_" + stem;
+            break;
+        }
+    }
+
+    // Enforce MAX_PATH headroom so suffix " (999)" + ext always fits safely
+    size_t overhead = cleanSaveDir.length() + 1 + ext.length() + 10;
+    size_t maxStemLen = (overhead < 248) ? (248 - overhead) : 16;
+    if (stem.length() > maxStemLen) {
+        stem = stem.substr(0, maxStemLen);
+        while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' ')) {
+            stem.pop_back();
+        }
+        if (stem.empty()) stem = L"video";
+    }
+
+    for (int suffix = 0; suffix <= 10000; ++suffix) {
+        std::wstring candidateName = (suffix == 0)
+                                     ? (stem + ext)
+                                     : (stem + L" (" + std::to_wstring(suffix) + L")" + ext);
+        std::wstring candidatePath = cleanSaveDir + L"\\" + candidateName;
+
+        if (GetFileAttributesW(candidatePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+
+        bool reservedOk = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (GetFileAttributesW(candidatePath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                !IsPathOwnedOrReservedLocked(candidatePath, itemId)) {
+                m_reservedDestPaths.push_back(candidatePath);
+                reservedOk = true;
+            }
+        }
+        if (!reservedOk) {
+            continue;
+        }
+
+        // Atomic move without MOVEFILE_REPLACE_EXISTING: Windows kernel guarantees zero overwrites
+        BOOL moved = MoveFileExW(sourcePath.c_str(), candidatePath.c_str(), MOVEFILE_COPY_ALLOWED);
+        DWORD err = moved ? 0 : GetLastError();
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto it = m_reservedDestPaths.begin(); it != m_reservedDestPaths.end(); ++it) {
+                if (_wcsicmp(it->c_str(), candidatePath.c_str()) == 0) {
+                    m_reservedDestPaths.erase(it);
+                    break;
+                }
+            }
+        }
+
+        if (moved) {
+            outFinalPath = candidatePath;
+            outFinalName = candidateName;
+            return true;
+        }
+
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS ||
+            GetFileAttributesW(candidatePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+
+        if (outSysError) *outSysError = err;
+        return false;
+    }
+
+    if (outSysError) *outSysError = ERROR_ALREADY_EXISTS;
+    return false;
 }
 
 void QueueManager::SetMaxConcurrent(int maxConcurrent) {
@@ -67,7 +262,7 @@ void QueueManager::SetMaxConcurrent(int maxConcurrent) {
     ProcessQueue();
 }
 
-int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir) {
+int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_nextId++;
 
@@ -77,6 +272,7 @@ int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFil
     item->customFilename = customFilename;
     item->formatCode = formatCode;
     item->saveDirectory = saveDir;
+    item->referer = referer;
     item->dateAdded = Utils::GetCurrentDateTimeString();
     item->status = ItemStatus::Queued;
     item->statusText = L"Queued";
@@ -178,7 +374,11 @@ bool QueueManager::RetryItem(int itemId) {
                 item->statusText = L"Queued";
                 item->errorReason.clear();
                 item->progress = 0.0f;
+                item->sizeStr = L"-";
                 item->speedEtaStr = L"-";
+                item->fullPath.clear();
+                item->stagedPath.clear();
+                item->finalFilename = item->customFilename;
                 item->isCancelled = false;
                 item->logOutput.clear();
 
@@ -244,6 +444,7 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
     }
 
     if (target) {
+        CleanJobTempDir(m_appDir + L"\\temp\\job_" + std::to_wstring(target->id));
         target->logOutput.clear();
         target->logOutput.shrink_to_fit();
     }
@@ -262,8 +463,10 @@ bool QueueManager::RenameItem(int itemId, const std::wstring& newName, std::wstr
             }
 
             std::wstring safeName = Utils::SanitizeFilename(newName);
-            if (safeName.empty() || (safeName == L"video1" && newName != L"video1" && Utils::Trim(newName).empty())) {
-                if (outErrorReason) *outErrorReason = L"The filename contains no valid characters (a-z, A-Z, 0-9).";
+            std::wstring trimmedInput = Utils::Trim(newName);
+            if (safeName.empty() || trimmedInput.empty() ||
+                trimmedInput.find_first_not_of(L"._ <>:\"/\\|?*\t\r\n") == std::wstring::npos) {
+                if (outErrorReason) *outErrorReason = L"The filename contains no valid Windows characters.";
                 return false;
             }
 
@@ -282,16 +485,7 @@ bool QueueManager::RenameItem(int itemId, const std::wstring& newName, std::wstr
                 }
 
                 std::wstring ext = Utils::GetFileExtension(item->fullPath);
-                std::wstring finalName = safeName;
-                std::wstring inputExt = Utils::GetFileExtension(finalName);
-                if (!ext.empty()) {
-                    if (_wcsicmp(inputExt.c_str(), ext.c_str()) != 0) {
-                        if (!inputExt.empty()) {
-                            finalName = finalName.substr(0, finalName.length() - inputExt.length());
-                        }
-                        finalName += ext;
-                    }
-                }
+                std::wstring finalName = Utils::EnsureFileExtension(safeName, ext);
 
                 std::wstring newFullPath = item->saveDirectory + L"\\" + finalName;
                 if (_wcsicmp(item->fullPath.c_str(), newFullPath.c_str()) == 0) {
@@ -661,9 +855,10 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
     if (destPos != std::wstring::npos) {
         std::wstring dest = Utils::Trim(line.substr(destPos + 13));
         if (!dest.empty()) {
-            std::wstring fname = StripPartExtension(Utils::GetFilenameFromPath(dest));
+            std::wstring strippedDest = StripPartExtension(dest);
+            item->stagedPath = strippedDest;
+            std::wstring fname = Utils::GetFilenameFromPath(strippedDest);
             item->finalFilename = fname;
-            item->fullPath = item->saveDirectory + L"\\" + fname;
             if (item->displayTitle == item->url || item->displayTitle.empty()) {
                 item->displayTitle = fname;
             }
@@ -678,9 +873,9 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
             size_t pathStart = toPos + 5;
             size_t pathEnd = line.find(L"\"", pathStart);
             if (pathEnd != std::wstring::npos) {
-                std::wstring movedDest = line.substr(pathStart, pathEnd - pathStart);
-                std::wstring fname = StripPartExtension(Utils::GetFilenameFromPath(movedDest));
-                item->fullPath = item->saveDirectory + L"\\" + fname;
+                std::wstring movedDest = StripPartExtension(line.substr(pathStart, pathEnd - pathStart));
+                item->stagedPath = movedDest;
+                std::wstring fname = Utils::GetFilenameFromPath(movedDest);
                 item->finalFilename = fname;
                 if (item->displayTitle == item->url || item->displayTitle.empty()) {
                     item->displayTitle = fname;
@@ -692,10 +887,11 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
     // Check [AVD_FILE] <filepath>
     size_t avdPos = line.find(L"[AVD_FILE] ");
     if (avdPos != std::wstring::npos) {
-        std::wstring fullPath = Utils::Trim(line.substr(avdPos + 11));
-        if (!fullPath.empty()) {
-            std::wstring fname = StripPartExtension(Utils::GetFilenameFromPath(fullPath));
-            item->fullPath = item->saveDirectory + L"\\" + fname;
+        std::wstring stagedFile = Utils::Trim(line.substr(avdPos + 11));
+        if (!stagedFile.empty()) {
+            std::wstring strippedStaged = StripPartExtension(stagedFile);
+            item->stagedPath = strippedStaged;
+            std::wstring fname = Utils::GetFilenameFromPath(strippedStaged);
             item->finalFilename = fname;
             if (item->displayTitle == item->url || item->displayTitle.empty()) {
                 item->displayTitle = item->finalFilename;
@@ -751,24 +947,45 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
             break;
     }
 
+    std::wstring saveDir;
+    std::wstring customNameCopy;
+    std::wstring refererCopy;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        saveDir = item->saveDirectory;
+        customNameCopy = item->customFilename;
+        refererCopy = item->referer;
+        item->stagedPath.clear();
+        item->fullPath.clear();
+    }
+
     // Clean save directory path (no trailing slashes)
-    std::wstring saveDir = item->saveDirectory;
     while (!saveDir.empty() && (saveDir.back() == L'\\' || saveDir.back() == L'/')) {
         saveDir.pop_back();
     }
     Utils::EnsureDirectoryExists(saveDir);
 
-    // App internal temp directory (for .part files, .m3u8 chunks, deno cache)
+    // App internal temp directory and strictly isolated per-job staging directory
+    // Keeping staging isolated prevents yt-dlp --no-overwrites from falsely skipping different URLs
+    // or overwriting existing files in saveDir before collision-free naming runs.
     std::wstring tempDir = m_appDir + L"\\temp";
     Utils::EnsureDirectoryExists(tempDir);
     std::wstring denoCacheDir = tempDir + L"\\deno";
     Utils::EnsureDirectoryExists(denoCacheDir);
+    std::wstring jobDir = tempDir + L"\\job_" + std::to_wstring(item->id);
+    CleanJobTempDir(jobDir);
+    Utils::EnsureDirectoryExists(jobDir);
 
     std::wstring outputFilenameTemplate;
-    if (!item->customFilename.empty()) {
-        std::wstring safeName = Utils::SanitizeFilename(item->customFilename);
-        outputFilenameTemplate = L"\"" + safeName + L".%(ext)s\"";
-        item->finalFilename = safeName;
+    std::wstring safeCustomBase;
+    if (!customNameCopy.empty()) {
+        safeCustomBase = Utils::SanitizeFilename(customNameCopy);
+        // Download using an ASCII-safe staging template inside isolated jobDir;
+        // MoveFileWithoutOverwrite applies safeCustomBase + real container extension afterwards,
+        // preventing yt-dlp template parsing errors on '%' or special characters in titles.
+        outputFilenameTemplate = L"\"media_%(autonumber)s.%(ext)s\"";
+        std::lock_guard<std::mutex> lock(m_mutex);
+        item->finalFilename = safeCustomBase;
     } else {
         outputFilenameTemplate = L"\"%(title)s.%(ext)s\"";
     }
@@ -779,19 +996,32 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     safeUrl.erase(std::remove(safeUrl.begin(), safeUrl.end(), L'\r'), safeUrl.end());
     safeUrl.erase(std::remove(safeUrl.begin(), safeUrl.end(), L'\n'), safeUrl.end());
 
-    // Safe stream options compatible across all sites and yt-dlp versions
-    // --restrict-filenames ensures output filenames only contain universal ASCII characters
-    std::wstring streamOptions = L"--retries 10 --fragment-retries 10 --restrict-filenames ";
+    // Optional validated referer argument
+    std::wstring refererArg;
+    if (!refererCopy.empty()) {
+        std::wstring cleanRef = Utils::ValidateAndSanitizeUrl(refererCopy);
+        cleanRef.erase(std::remove(cleanRef.begin(), cleanRef.end(), L'\"'), cleanRef.end());
+        cleanRef.erase(std::remove(cleanRef.begin(), cleanRef.end(), L'\r'), cleanRef.end());
+        cleanRef.erase(std::remove(cleanRef.begin(), cleanRef.end(), L'\n'), cleanRef.end());
+        if (!cleanRef.empty()) {
+            refererArg = L"--referer \"" + cleanRef + L"\" ";
+        }
+    }
 
-    // -P home:<saveDir> -P temp:<tempDir> routes all fragments and temp files into AVD\temp!
-    std::wstring pathArgs = L"-P \"home:" + saveDir + L"\" -P \"temp:" + tempDir + L"\" ";
+    // Safe stream options compatible across all sites and yt-dlp versions
+    // --windows-filenames preserves spaces, hyphens, quotes, dots, parentheses, and Unicode while keeping Win32 safety
+    std::wstring streamOptions = L"--retries 10 --fragment-retries 10 --windows-filenames ";
+
+    // Stage output and temp fragments inside isolated jobDir; finalized atomically into saveDir on completion
+    std::wstring pathArgs = L"-P \"home:" + jobDir + L"\" -P \"temp:" + jobDir + L"\" ";
 
     std::wstring cmdLine = L"\"" + ytdlpExe + L"\" --no-overwrites --progress --newline --no-mtime "
                          + streamOptions
                          + L"--print \"after_move:[AVD_FILE] %(filepath)s\" "
-                         + denoArg + ffmpegArg + formatArgs + pathArgs + L"-o " + outputFilenameTemplate + L" \"" + safeUrl + L"\"";
+                         + denoArg + ffmpegArg + refererArg + formatArgs + pathArgs + L"-o " + outputFilenameTemplate + L" \"" + safeUrl + L"\"";
 
     if (item->isCancelled) {
+        CleanJobTempDir(jobDir);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Cancelled;
@@ -809,9 +1039,13 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     HANDLE hReadPipe = NULL;
     HANDLE hWritePipe = NULL;
     if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
-        item->status = ItemStatus::Failed;
-        item->statusText = L"System pipe error";
-        if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+        CleanJobTempDir(jobDir);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            item->status = ItemStatus::Failed;
+            item->statusText = L"System pipe error";
+            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+        }
         ProcessQueue();
         return;
     }
@@ -847,6 +1081,7 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     if (item->isCancelled) {
         CloseHandle(hWritePipe);
         CloseHandle(hReadPipe);
+        CleanJobTempDir(jobDir);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Cancelled;
@@ -873,6 +1108,7 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
 
     if (!created) {
         CloseHandle(hReadPipe);
+        CleanJobTempDir(jobDir);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Failed;
@@ -956,86 +1192,188 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 
+    std::wstring stagedCandidate;
+    bool wasCancelled = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         item->hProcess = NULL;
         item->processId = 0;
+        wasCancelled = item->isCancelled.load();
+        stagedCandidate = item->stagedPath;
+    }
 
-        if (item->isCancelled) {
+    if (wasCancelled) {
+        CleanJobTempDir(jobDir);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Cancelled;
             item->statusText = L"Cancelled";
             item->speedEtaStr = L"-";
-        } else if (exitCode == 0) {
-            item->status = ItemStatus::Completed;
-            item->statusText = L"Completed";
-            item->progress = 100.0f;
-            item->speedEtaStr = L"Done";
-
-            if (item->fullPath.empty() || !Utils::FileExists(item->fullPath)) {
-                // Check if .part or .ytdl was left on the path
-                if (!item->fullPath.empty()) {
-                    std::wstring stripped = item->fullPath;
-                    if (stripped.length() > 5 && _wcsicmp(stripped.substr(stripped.length() - 5).c_str(), L".part") == 0) {
-                        stripped = stripped.substr(0, stripped.length() - 5);
-                    } else if (stripped.length() > 5 && _wcsicmp(stripped.substr(stripped.length() - 5).c_str(), L".ytdl") == 0) {
-                        stripped = stripped.substr(0, stripped.length() - 5);
-                    }
-                    if (Utils::FileExists(stripped)) {
-                        item->fullPath = stripped;
-                        item->finalFilename = Utils::GetFilenameFromPath(stripped);
-                    }
-                }
-
-                // If still not found, search with sanitized customFilename pattern
-                if (!Utils::FileExists(item->fullPath) && !item->customFilename.empty()) {
-                    std::wstring searchPattern = item->saveDirectory + L"\\" + item->customFilename + L".*";
-                    WIN32_FIND_DATAW fd;
-                    HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
-                    if (hFind != INVALID_HANDLE_VALUE) {
-                        do {
-                            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                                wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
-                                std::wstring foundName = fd.cFileName;
-                                if (foundName.length() <= 5 || _wcsicmp(foundName.substr(foundName.length() - 5).c_str(), L".part") != 0) {
-                                    item->finalFilename = foundName;
-                                    item->fullPath = item->saveDirectory + L"\\" + foundName;
-                                    break;
-                                }
-                            }
-                        } while (FindNextFileW(hFind, &fd));
-                        FindClose(hFind);
-                    }
-                }
-
-                // If still not found, search with finalFilename
-                if (!Utils::FileExists(item->fullPath) && !item->finalFilename.empty() && item->finalFilename != L".") {
-                    std::wstring candidate = item->saveDirectory + L"\\" + item->finalFilename;
-                    if (Utils::FileExists(candidate)) {
-                        item->fullPath = candidate;
-                    }
-                }
-            }
-
-            // Sync displayTitle so UI and final file name on disk match perfectly
-            if (!item->finalFilename.empty()) {
-                if (item->displayTitle == item->url || item->displayTitle.empty()) {
-                    item->displayTitle = item->finalFilename;
-                }
-            }
-
-            // Reclaim memory: Discard verbose yt-dlp logs and keep a clean summary of the verified destination file
-            item->logOutput = L"Download completed successfully.\r\nFile: " + item->finalFilename +
-                              L"\r\nLocation: " + item->fullPath + L"\r\n";
-            item->logOutput.shrink_to_fit();
-        } else {
-            item->status = ItemStatus::Failed;
-            if (!item->errorReason.empty()) {
-                item->statusText = item->errorReason;
-            } else {
-                item->statusText = L"Failed (code " + std::to_wstring(exitCode) + L")";
-            }
-            item->speedEtaStr = L"-";
         }
+    } else if (exitCode == 0) {
+        // Locate verified downloaded file inside isolated jobDir
+        auto isTempPartial = [](const std::wstring& name) -> bool {
+            std::wstring ext = Utils::GetFileExtension(name);
+            return (_wcsicmp(ext.c_str(), L".part") == 0 ||
+                    _wcsicmp(ext.c_str(), L".ytdl") == 0 ||
+                    _wcsicmp(ext.c_str(), L".tmp") == 0);
+        };
+
+        if (!stagedCandidate.empty() && !Utils::FileExists(stagedCandidate)) {
+            if (isTempPartial(stagedCandidate)) {
+                size_t dot = stagedCandidate.find_last_of(L'.');
+                if (dot != std::wstring::npos) {
+                    std::wstring stripped = stagedCandidate.substr(0, dot);
+                    if (Utils::FileExists(stripped)) {
+                        stagedCandidate = stripped;
+                    }
+                }
+            }
+        }
+
+        if (stagedCandidate.empty() || !Utils::FileExists(stagedCandidate)) {
+            stagedCandidate.clear();
+            unsigned long long largestSize = 0;
+            std::wstring searchPattern = jobDir + L"\\*";
+            WIN32_FIND_DATAW fd;
+            HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                        wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+                        std::wstring foundName = fd.cFileName;
+                        if (!isTempPartial(foundName)) {
+                            unsigned long long fsize = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                            if (stagedCandidate.empty() || fsize >= largestSize) {
+                                stagedCandidate = jobDir + L"\\" + foundName;
+                                largestSize = fsize;
+                            }
+                        }
+                    }
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
+        }
+
+        if (stagedCandidate.empty() || !Utils::FileExists(stagedCandidate)) {
+            CleanJobTempDir(jobDir);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            item->status = ItemStatus::Failed;
+            item->statusText = L"Failed (No output file)";
+            item->errorReason = L"No output file was downloaded";
+            item->progress = 0.0f;
+            item->speedEtaStr = L"-";
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                item->statusText = L"Saving file...";
+                if (m_notifyHwnd) {
+                    PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
+                }
+            }
+
+            std::wstring stagedFilename = Utils::GetFilenameFromPath(stagedCandidate);
+            std::wstring stagedExt = Utils::GetFileExtension(stagedFilename);
+            if (stagedExt.empty()) {
+                stagedExt = (item->formatCode == 2) ? L".mp3" : L".mp4";
+            }
+
+            std::wstring preferredName = !safeCustomBase.empty()
+                                         ? Utils::EnsureFileExtension(safeCustomBase, stagedExt)
+                                         : Utils::EnsureFileExtension(stagedFilename, stagedExt);
+            std::wstring finalDestPath;
+            std::wstring finalDestName;
+            DWORD moveErr = 0;
+            bool moved = MoveFileWithoutOverwrite(stagedCandidate, saveDir, preferredName, item->id, finalDestPath, finalDestName, &moveErr);
+
+            // If any extra media files remain in jobDir (e.g. playlist links), move them safely too
+            if (moved) {
+                std::wstring extraPattern = jobDir + L"\\*";
+                WIN32_FIND_DATAW fdExtra;
+                HANDLE hFindExtra = FindFirstFileW(extraPattern.c_str(), &fdExtra);
+                if (hFindExtra != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(fdExtra.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                            wcscmp(fdExtra.cFileName, L".") != 0 && wcscmp(fdExtra.cFileName, L"..") != 0) {
+                            std::wstring extraName = fdExtra.cFileName;
+                            if (!isTempPartial(extraName)) {
+                                std::wstring extraSrc = jobDir + L"\\" + extraName;
+                                std::wstring extraExt = Utils::GetFileExtension(extraName);
+                                if (extraExt.empty()) {
+                                    extraExt = (item->formatCode == 2) ? L".mp3" : L".mp4";
+                                }
+                                std::wstring extraPref = !safeCustomBase.empty()
+                                                         ? Utils::EnsureFileExtension(safeCustomBase, extraExt)
+                                                         : Utils::EnsureFileExtension(extraName, extraExt);
+                                std::wstring dummyPath, dummyName;
+                                MoveFileWithoutOverwrite(extraSrc, saveDir, extraPref, -1, dummyPath, dummyName);
+                            }
+                        }
+                    } while (FindNextFileW(hFindExtra, &fdExtra));
+                    FindClose(hFindExtra);
+                }
+            }
+
+            CleanJobTempDir(jobDir);
+
+            if (moved) {
+                WIN32_FILE_ATTRIBUTE_DATA fad = { 0 };
+                std::wstring measuredSize;
+                if (GetFileAttributesExW(finalDestPath.c_str(), GetFileExInfoStandard, &fad)) {
+                    unsigned long long bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+                    measuredSize = Utils::FormatFileSize(bytes);
+                }
+
+                std::lock_guard<std::mutex> lock(m_mutex);
+                item->fullPath = finalDestPath;
+                item->finalFilename = finalDestName;
+                if ((item->sizeStr == L"-" || item->sizeStr.empty()) && !measuredSize.empty()) {
+                    item->sizeStr = measuredSize;
+                }
+
+                std::wstring finalExt = Utils::GetFileExtension(finalDestName);
+                std::wstring finalStem = (!finalExt.empty() && finalDestName.length() > finalExt.length())
+                                         ? finalDestName.substr(0, finalDestName.length() - finalExt.length())
+                                         : finalDestName;
+
+                if (item->displayTitle == item->url || item->displayTitle.empty()) {
+                    item->displayTitle = finalDestName;
+                } else if (_wcsicmp(finalDestName.c_str(), preferredName.c_str()) != 0) {
+                    // Collision auto-rename occurred; reflect the unique name on the UI card
+                    item->displayTitle = finalStem;
+                }
+
+                item->status = ItemStatus::Completed;
+                item->statusText = L"Completed";
+                item->progress = 100.0f;
+                item->speedEtaStr = L"Done";
+
+                std::wstring logSummary = L"Download completed successfully.\r\nFile: " + item->finalFilename +
+                                          L"\r\nLocation: " + item->fullPath + L"\r\n";
+                if (_wcsicmp(finalDestName.c_str(), preferredName.c_str()) != 0) {
+                    logSummary += L"Note: Renamed from \"" + preferredName + L"\" to avoid overwriting an existing file.\r\n";
+                }
+                item->logOutput = logSummary;
+                item->logOutput.shrink_to_fit();
+            } else {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                item->status = ItemStatus::Failed;
+                item->errorReason = L"Failed to save file (code " + std::to_wstring(moveErr) + L")";
+                item->statusText = item->errorReason;
+                item->progress = 0.0f;
+                item->speedEtaStr = L"-";
+            }
+        }
+    } else {
+        CleanJobTempDir(jobDir);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        item->status = ItemStatus::Failed;
+        if (!item->errorReason.empty()) {
+            item->statusText = item->errorReason;
+        } else {
+            item->statusText = L"Failed (code " + std::to_wstring(exitCode) + L")";
+        }
+        item->speedEtaStr = L"-";
     }
 
     if (m_notifyHwnd) {

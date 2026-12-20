@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 #include <string>
 #include <vector>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "card_list_view.h"
 #include "dep_checker.h"
 #include "dialogs.h"
+#include "external_ipc.h"
 #include "../res/resource.h"
 
 // Control IDs
@@ -48,11 +50,7 @@
 #define IDC_STATIC_SUMMARY      1037
 #define IDC_BTN_RETRY           1038
 
-// Component Status IDs
-#define IDC_BTN_DEP_YTDLP       1040
-#define IDC_BTN_DEP_DENO        1041
-#define IDC_BTN_DEP_FFMPEG      1042
-#define IDC_BTN_CHECK_UPDATES   1043
+// Component & Update IDs (defined in res/resource.h)
 #define WM_AVD_DEP_UPDATE       (WM_USER + 104)
 
 // Context Menu IDs
@@ -76,9 +74,12 @@ static ConfigManager g_configMgr;
 static QueueManager g_queueMgr;
 static CardListView g_cardListView;
 static DepChecker g_depChecker;
+static ExternalHttpServer g_httpServer;
+static HANDLE g_hInstanceMutex = NULL;
 
 // Control Handles
 static HWND g_hTooltip = NULL;
+static HWND g_hBtnDepAvd = NULL;
 static HWND g_hBtnDepYtDlp = NULL;
 static HWND g_hBtnDepDeno = NULL;
 static HWND g_hBtnDepFFmpeg = NULL;
@@ -112,6 +113,7 @@ void CreateControls(HWND hWnd);
 void CheckMissingPrerequisites();
 void HandleCtrlVPressed();
 void AddUrlsFromInput();
+ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRequest>& requests, bool interactiveWarnings);
 void UpdateSummaryBar();
 void SyncHistoryFile();
 
@@ -159,9 +161,82 @@ LRESULT CALLBACK EditUrlSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
 void CheckMissingPrerequisites();
 void CheckWindowsPathBugs();
 
+static void GentleNotifyTaskbar(HWND hWnd) {
+    if (!hWnd) return;
+    FLASHWINFO fwi = { sizeof(FLASHWINFO) };
+    fwi.hwnd = hWnd;
+    fwi.dwFlags = FLASHW_TRAY;
+    fwi.uCount = 2;
+    fwi.dwTimeout = 0;
+    FlashWindowEx(&fwi);
+}
+
 // WinMain
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hInstance = hInstance;
+
+    const wchar_t CLASS_NAME[] = L"AVD_MainWindowClass";
+
+    // Parse command line arguments (supports avd:// protocol URIs, --url, and direct links)
+    std::vector<ExternalDownloadRequest> startupRequests;
+    bool unregisterProtocol = false;
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            std::vector<std::wstring> rawArgs;
+            for (int i = 1; i < argc; ++i) {
+                rawArgs.emplace_back(argv[i]);
+            }
+            LocalFree(argv);
+            ExternalIPC::ParseExternalArgs(rawArgs, startupRequests, unregisterProtocol);
+        }
+    }
+
+    if (unregisterProtocol) {
+        ExternalIPC::UnregisterAvdProtocolInHKCU();
+        if (startupRequests.empty()) {
+            return 0;
+        }
+    }
+
+    // Single-instance check: forward incoming external links to existing AVD window instead of spawning duplicates
+    g_hInstanceMutex = CreateMutexW(NULL, FALSE, L"Local\\AVD_SingleInstance_Mutex");
+    if (g_hInstanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND hExistingWnd = NULL;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            hExistingWnd = FindWindowW(CLASS_NAME, NULL);
+            if (hExistingWnd) break;
+            Sleep(100);
+        }
+        if (hExistingWnd) {
+            if (!startupRequests.empty()) {
+                std::string jsonPayload = ExternalIPC::SerializeRequestsJson(startupRequests);
+                COPYDATASTRUCT cds = { 0 };
+                cds.dwData = AVD_COPYDATA_MAGIC;
+                cds.cbData = (DWORD)jsonPayload.size();
+                cds.lpData = (PVOID)jsonPayload.data();
+                SendMessageTimeoutW(hExistingWnd, WM_COPYDATA, (WPARAM)NULL, (LPARAM)&cds, SMTO_ABORTIFHUNG, 3000, NULL);
+            } else {
+                if (IsIconic(hExistingWnd)) {
+                    ShowWindow(hExistingWnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hExistingWnd);
+            }
+        }
+        CloseHandle(g_hInstanceMutex);
+        g_hInstanceMutex = NULL;
+        return 0;
+    }
+
+    // Register per-user avd:// URL protocol automatically in HKCU so Chrome/Windows launch links work immediately
+    {
+        wchar_t exePathBuf[MAX_PATH] = { 0 };
+        DWORD exeLen = GetModuleFileNameW(NULL, exePathBuf, MAX_PATH);
+        if (exeLen > 0 && exeLen < MAX_PATH) {
+            ExternalIPC::RegisterAvdProtocolInHKCU(exePathBuf);
+        }
+    }
 
     INITCOMMONCONTROLSEX icex;
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
@@ -169,8 +244,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     InitCommonControlsEx(&icex);
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-
-    const wchar_t CLASS_NAME[] = L"AVD_MainWindowClass";
 
     WNDCLASSEXW wc = { 0 };
     wc.cbSize = sizeof(WNDCLASSEXW);
@@ -200,7 +273,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hMainWnd = CreateWindowExW(
         0,
         CLASS_NAME,
-        L"AVD - Advanced Video Downloader",
+        L"AVD - Advanced Video Downloader v" AVD_VERSION_WSTR,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         x, y, w, h,
         NULL,
@@ -235,10 +308,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // Check for Windows Path & Naming Bugs (MAX_PATH, reserved DOS names, trailing dots/spaces, encoding)
     CheckWindowsPathBugs();
 
-    // Start background dependency checker (yt-dlp, deno, ffmpeg)
+    // Start background dependency & AVD release checker (AVD, yt-dlp, deno, ffmpeg)
     // Only connect online if autoCheckUpdates is explicitly enabled (disabled by default for anti-MITM security)
     g_depChecker.Init(g_hMainWnd, WM_AVD_DEP_UPDATE, g_configMgr.GetAppDir());
+    if (g_configMgr.GetConfig().autoCheckUpdates && g_hBtnCheckUpdates) {
+        EnableWindow(g_hBtnCheckUpdates, FALSE);
+        SetWindowTextW(g_hBtnCheckUpdates, L"Checking...");
+    }
     g_depChecker.StartCheckAsync(g_configMgr.GetConfig().autoCheckUpdates);
+
+    // Start local loopback HTTP bridge (127.0.0.1:45890) for zero-popup browser extension & external tool integration
+    g_httpServer.Start(g_hMainWnd, &g_queueMgr, AVD_IPC_HTTP_PORT);
+
+    // Enqueue any URLs passed on startup CLI / avd:// protocol launch
+    if (!startupRequests.empty()) {
+        auto startupRes = EnqueueDownloadRequests(startupRequests, false);
+        if (startupRes.queuedCount > 0) {
+            GentleNotifyTaskbar(g_hMainWnd);
+        }
+    }
 
     HACCEL hAccel = LoadAccelerators(hInstance, MAKEINTRESOURCE(IDR_ACCELERATOR1));
 
@@ -267,7 +355,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
     }
 
+    g_httpServer.Stop();
     CoUninitialize();
+    if (g_hInstanceMutex) {
+        CloseHandle(g_hInstanceMutex);
+        g_hInstanceMutex = NULL;
+    }
     return (int)msg.wParam;
 }
 
@@ -518,15 +611,19 @@ void CreateControls(HWND hWnd) {
     // ==========================================
     // MAIN AREA: Card / Pill Queue & History View
     // ==========================================
-    g_cardListView.Create(hWnd, g_hInstance, 16, 136, 1008, 514, IDC_LIST_QUEUE);
+    g_cardListView.Create(hWnd, g_hInstance, 16, 136, 1008, 492, IDC_LIST_QUEUE);
     g_cardListView.SetQueueManager(&g_queueMgr);
 
     // ==========================================
-    // BOTTOM TOOLBAR: Actions, Dependencies & Summary
+    // BOTTOM PANEL (Two Clear Rows: Queue Controls + App/Engine Versions)
     // ==========================================
+    CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                    16, 636, 1008, 2, hWnd, NULL, g_hInstance, NULL);
+
+    // --- Row 1 (y=646): Queue Management & Live Status Summary ---
     g_hBtnClearDone = CreateWindowExW(0, L"BUTTON", L"Clear Finished",
                                       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                      16, 660, 102, 28, hWnd, (HMENU)IDC_BTN_CLEAR_DONE, g_hInstance, NULL);
+                                      16, 646, 122, 28, hWnd, (HMENU)IDC_BTN_CLEAR_DONE, g_hInstance, NULL);
     SendMessageW(g_hBtnClearDone, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
     AddControlTooltip(g_hTooltip, g_hBtnClearDone,
@@ -534,11 +631,10 @@ void CreateControls(HWND hWnd) {
         L"Clears completed, failed, and cancelled download cards from this list.\n\n"
         L"Note: This only cleans up the list view. Downloaded files are kept safely on your disk.");
 
-    // Pause / Resume Queue Button
     std::wstring pauseBtnText = g_configMgr.GetConfig().queuePaused ? L"▶ Resume Queue" : L"⏸ Pause Queue";
     g_hBtnPauseQueue = CreateWindowExW(0, L"BUTTON", pauseBtnText.c_str(),
                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                       124, 660, 108, 28, hWnd, (HMENU)IDC_BTN_PAUSE_QUEUE, g_hInstance, NULL);
+                                       146, 646, 134, 28, hWnd, (HMENU)IDC_BTN_PAUSE_QUEUE, g_hInstance, NULL);
     SendMessageW(g_hBtnPauseQueue, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
     AddControlTooltip(g_hTooltip, g_hBtnPauseQueue,
@@ -546,10 +642,34 @@ void CreateControls(HWND hWnd) {
         L"When paused, currently active downloads finish normally, but no new downloads from the queue will start until you resume.\n\n"
         L"Advice: Useful when you need bandwidth or want to update yt-dlp/Deno safely without stopping active downloads.");
 
-    // Dependency Status Badges (Owner-drawn pills with colorful dots)
+    g_hStaticSummary = CreateWindowExW(0, L"STATIC", L"Queue: Running   |   Active: 0   |   Queued: 0   |   Completed: 0",
+                                       WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_NOPREFIX,
+                                       504, 651, 520, 20, hWnd, (HMENU)IDC_STATIC_SUMMARY, g_hInstance, NULL);
+    SendMessageW(g_hStaticSummary, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+
+    CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                    16, 682, 1008, 2, hWnd, NULL, g_hInstance, NULL);
+
+    // --- Row 2 (y=692): App & Component Versions + Update Controls ---
+    HWND hStaticVers = CreateWindowExW(0, L"STATIC", L"Versions:",
+                                       WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                       16, 697, 62, 18, hWnd, NULL, g_hInstance, NULL);
+    SendMessageW(hStaticVers, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+
+    g_hBtnDepAvd = CreateWindowExW(0, L"BUTTON", L"AVD",
+                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                   82, 692, 124, 28, hWnd, (HMENU)IDC_BTN_DEP_AVD, g_hInstance, NULL);
+
+    AddControlTooltip(g_hTooltip, g_hBtnDepAvd,
+        L"AVD - Advanced Video Downloader (v" AVD_VERSION_WSTR L")\n"
+        L"Current version of AVD itself:\n"
+        L"• Green: Latest version (or not yet checked online)\n"
+        L"• Yellow: Newer AVD release available on GitHub\n\n"
+        L"Click to view release status and check for AVD updates.");
+
     g_hBtnDepYtDlp = CreateWindowExW(0, L"BUTTON", L"yt-dlp",
                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                     238, 660, 138, 28, hWnd, (HMENU)IDC_BTN_DEP_YTDLP, g_hInstance, NULL);
+                                     214, 692, 160, 28, hWnd, (HMENU)IDC_BTN_DEP_YTDLP, g_hInstance, NULL);
 
     AddControlTooltip(g_hTooltip, g_hBtnDepYtDlp,
         L"yt-dlp Core Engine\n"
@@ -561,7 +681,7 @@ void CreateControls(HWND hWnd) {
 
     g_hBtnDepDeno = CreateWindowExW(0, L"BUTTON", L"Deno",
                                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                    382, 660, 132, 28, hWnd, (HMENU)IDC_BTN_DEP_DENO, g_hInstance, NULL);
+                                    382, 692, 132, 28, hWnd, (HMENU)IDC_BTN_DEP_DENO, g_hInstance, NULL);
 
     AddControlTooltip(g_hTooltip, g_hBtnDepDeno,
         L"Deno JavaScript Runtime\n"
@@ -574,7 +694,7 @@ void CreateControls(HWND hWnd) {
 
     g_hBtnDepFFmpeg = CreateWindowExW(0, L"BUTTON", L"FFmpeg",
                                       WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                      520, 660, 138, 28, hWnd, (HMENU)IDC_BTN_DEP_FFMPEG, g_hInstance, NULL);
+                                      522, 692, 142, 28, hWnd, (HMENU)IDC_BTN_DEP_FFMPEG, g_hInstance, NULL);
 
     AddControlTooltip(g_hTooltip, g_hBtnDepFFmpeg,
         L"FFmpeg Media Processor\n"
@@ -588,31 +708,26 @@ void CreateControls(HWND hWnd) {
     // Check Updates Button (Check only)
     g_hBtnCheckUpdates = CreateWindowExW(0, L"BUTTON", L"🔄 Check Updates",
                                          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                         664, 660, 116, 28, hWnd, (HMENU)IDC_BTN_CHECK_UPDATES, g_hInstance, NULL);
+                                         688, 692, 136, 28, hWnd, (HMENU)IDC_BTN_CHECK_UPDATES, g_hInstance, NULL);
     SendMessageW(g_hBtnCheckUpdates, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
 
     AddControlTooltip(g_hTooltip, g_hBtnCheckUpdates,
         L"Check for Updates\n"
-        L"Queries GitHub releases online to detect if a newer version of yt-dlp, Deno, or FFmpeg is available.\n\n"
-        L"Note: This only checks for updates and compares versions; it does not download or modify any files.");
+        L"Queries GitHub releases online to check if newer versions of AVD, yt-dlp, Deno, or FFmpeg are available.\n\n"
+        L"Note: This only checks versions and highlights outdated badges in yellow; it does not download or modify any files.");
 
     // Auto-check updates checkbox (disabled by default for security / MITM protection)
     g_hChkAutoUpdates = CreateWindowExW(0, L"BUTTON", L"Auto-check updates",
                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                        786, 664, 126, 20, hWnd, (HMENU)IDC_CHK_AUTO_UPDATES, g_hInstance, NULL);
+                                        834, 696, 190, 20, hWnd, (HMENU)IDC_CHK_AUTO_UPDATES, g_hInstance, NULL);
     SendMessageW(g_hChkAutoUpdates, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
     Button_SetCheck(g_hChkAutoUpdates, g_configMgr.GetConfig().autoCheckUpdates ? BST_CHECKED : BST_UNCHECKED);
 
     AddControlTooltip(g_hTooltip, g_hChkAutoUpdates,
         L"Auto-Check Updates (Disabled by default for security)\n"
-        L"When enabled, AVD queries GitHub releases online to detect if a newer version of yt-dlp, Deno, or FFmpeg is available.\n\n"
+        L"When enabled, AVD automatically checks GitHub releases on startup for newer versions of AVD, yt-dlp, Deno, and FFmpeg.\n\n"
         L"Security note: Kept disabled by default to protect against MITM (man-in-the-middle) attacks on untrusted networks.\n\n"
-        L"Advice: You can leave this disabled and check manually by clicking 'Check Updates'!");
-
-    g_hStaticSummary = CreateWindowExW(0, L"STATIC", L"Active: 0 | Queued: 0",
-                                       WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_NOPREFIX,
-                                       916, 665, 108, 20, hWnd, (HMENU)IDC_STATIC_SUMMARY, g_hInstance, NULL);
-    SendMessageW(g_hStaticSummary, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+        L"Advice: Leave unchecked for zero startup network requests and click 'Check Updates' whenever you want.");
 }
 
 void UpdateListViewRow(int itemId) {
@@ -622,11 +737,11 @@ void UpdateListViewRow(int itemId) {
 void UpdateSummaryBar() {
     int active = 0, queued = 0, completed = 0;
     g_queueMgr.GetCounts(active, queued, completed);
-    wchar_t buf[128];
+    wchar_t buf[160];
     if (g_queueMgr.IsPaused()) {
-        swprintf_s(buf, L"⏸ Paused | A: %d | Q: %d", active, queued);
+        swprintf_s(buf, L"⏸ Queue Paused   |   Active: %d   |   Queued: %d   |   Completed: %d", active, queued, completed);
     } else {
-        swprintf_s(buf, L"Active: %d | Queued: %d", active, queued);
+        swprintf_s(buf, L"Queue: Running   |   Active: %d   |   Queued: %d   |   Completed: %d", active, queued, completed);
     }
     SetWindowTextW(g_hStaticSummary, buf);
 }
@@ -650,6 +765,174 @@ void SyncHistoryFile() {
     g_configMgr.SaveAllHistory(histList);
 }
 
+ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRequest>& requests, bool interactiveWarnings) {
+    ExternalQueueResult result;
+    result.paused = g_queueMgr.IsPaused();
+
+    if (requests.empty()) {
+        return result;
+    }
+
+    // Safety check: verify yt-dlp.exe, deno.exe, and ffmpeg.exe exist before creating downloads
+    std::wstring missing;
+    if (!Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing)) {
+        result.missingPrereqs = true;
+        result.errorMessage = missing;
+        if (interactiveWarnings) {
+            std::wstring msg = L"Cannot start download. Required files missing:\n" + missing +
+                               L"\nPlease place them into the AVD folder or install them to your system PATH.";
+            MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Required Files Missing", MB_ICONERROR);
+        }
+        return result;
+    }
+
+    // Read Save Folder (case-insensitive & default toggle aware)
+    std::wstring saveFolder;
+    if (Button_GetCheck(g_hChkDefaultFolder) == BST_CHECKED) {
+        saveFolder = g_configMgr.GetDefaultDownloadFolder();
+    } else {
+        wchar_t folderBuf[MAX_PATH] = { 0 };
+        GetWindowTextW(g_hEditFolder, folderBuf, MAX_PATH);
+        saveFolder = Utils::NormalizePath(folderBuf);
+        if (saveFolder.empty() || Utils::PathsEqual(saveFolder, g_configMgr.GetDefaultDownloadFolder())) {
+            saveFolder = g_configMgr.GetDefaultDownloadFolder();
+        }
+    }
+    Utils::EnsureDirectoryExists(saveFolder);
+    g_configMgr.GetConfig().downloadFolder = saveFolder;
+
+    // Read UI default Format
+    int uiFormatCode = ComboBox_GetCurSel(g_hComboFormat);
+    if (uiFormatCode < 0) uiFormatCode = 0;
+    g_configMgr.GetConfig().format = uiFormatCode;
+
+    // Read Autonaming
+    bool autonaming = (Button_GetCheck(g_hChkAutoname) == BST_CHECKED);
+    g_configMgr.GetConfig().autonaming = autonaming;
+
+    wchar_t autoBuf[256] = { 0 };
+    GetWindowTextW(g_hEditAutoname, autoBuf, 256);
+    std::wstring autonameVal = Utils::Trim(autoBuf);
+    if (autonameVal.empty()) {
+        autonameVal = L"video1";
+        SetWindowTextW(g_hEditAutoname, L"video1");
+    }
+    if (autonaming) {
+        autonameVal = Utils::PrepareInitialAutoname(autonameVal);
+    }
+
+    for (const auto& req : requests) {
+        std::wstring url = Utils::ValidateAndSanitizeUrl(req.url);
+        if (url.empty()) {
+            result.invalidCount++;
+            continue;
+        }
+
+        // 1. Check if already active or queued
+        if (g_queueMgr.IsUrlActiveOrQueued(url)) {
+            result.duplicateCount++;
+            continue;
+        }
+
+        // 2. Check if already downloaded on disk
+        auto existing = g_queueMgr.FindExistingItemByUrl(url);
+        if (existing) {
+            if (!existing->fullPath.empty() && Utils::FileExists(existing->fullPath)) {
+                std::wstring desiredName;
+                if (autonaming) {
+                    desiredName = Utils::SanitizeFilename(autonameVal);
+                    autonameVal = Utils::IncrementAutoname(autonameVal);
+                } else if (!req.title.empty()) {
+                    desiredName = Utils::SanitizeFilename(req.title);
+                }
+
+                if (!desiredName.empty()) {
+                    std::wstring ext = Utils::GetFileExtension(existing->fullPath);
+                    if (ext.empty()) {
+                        std::wstring fallbackExt = Utils::GetFileExtension(existing->finalFilename);
+                        if (!fallbackExt.empty() && Utils::IsKnownMediaExtension(fallbackExt)) {
+                            ext = fallbackExt;
+                        } else {
+                            ext = (existing->formatCode == 2) ? L".mp3" : L".mp4";
+                        }
+                    }
+
+                    std::wstring baseStem = Utils::StripFileExtension(desiredName, ext);
+                    while (!baseStem.empty() && (baseStem.back() == L'.' || baseStem.back() == L' ')) {
+                        baseStem.pop_back();
+                    }
+                    if (baseStem.empty()) baseStem = desiredName;
+
+                    std::wstring newStem = baseStem;
+                    std::wstring newFinalName = newStem + ext;
+                    std::wstring newFullPath = existing->saveDirectory + L"\\" + newFinalName;
+
+                    int dupIndex = 1;
+                    while (GetFileAttributesW(newFullPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                           _wcsicmp(newFullPath.c_str(), existing->fullPath.c_str()) != 0) {
+                        newStem = baseStem + L" (" + std::to_wstring(dupIndex++) + L")";
+                        newFinalName = newStem + ext;
+                        newFullPath = existing->saveDirectory + L"\\" + newFinalName;
+                    }
+
+                    if (_wcsicmp(newFullPath.c_str(), existing->fullPath.c_str()) != 0) {
+                        if (MoveFileExW(existing->fullPath.c_str(), newFullPath.c_str(), MOVEFILE_COPY_ALLOWED)) {
+                            existing->fullPath = newFullPath;
+                            existing->finalFilename = newFinalName;
+                            existing->displayTitle = newStem;
+                        }
+                    } else {
+                        existing->displayTitle = newStem;
+                    }
+                }
+
+                existing->status = ItemStatus::Completed;
+                existing->statusText = L"Completed";
+                existing->speedEtaStr = L"Done";
+                existing->progress = 100.0f;
+                existing->dateAdded = Utils::GetCurrentDateTimeString();
+
+                UpdateListViewRow(existing->id);
+                result.duplicateCount++;
+                continue;
+            } else {
+                int deadId = existing->id;
+                g_queueMgr.DeleteItem(deadId, false);
+                SyncHistoryFile();
+            }
+        }
+
+        // 3. Add fresh download item to queue
+        std::wstring customName;
+        if (autonaming) {
+            customName = Utils::SanitizeFilename(autonameVal);
+            autonameVal = Utils::IncrementAutoname(autonameVal);
+        } else if (!req.title.empty()) {
+            customName = Utils::SanitizeFilename(req.title);
+        } else {
+            customName = Utils::ExtractCleanTitleFromUrl(url);
+        }
+
+        int effectiveFormat = (req.formatCode >= 0 && req.formatCode <= 3) ? req.formatCode : uiFormatCode;
+        g_queueMgr.AddItem(url, customName, effectiveFormat, saveFolder, req.referer);
+        result.queuedCount++;
+    }
+
+    g_cardListView.Refresh();
+
+    if (autonaming) {
+        SetWindowTextW(g_hEditAutoname, autonameVal.c_str());
+        g_configMgr.GetConfig().autonameValue = autonameVal;
+    }
+
+    g_configMgr.SaveConfig();
+    SyncHistoryFile();
+
+    g_queueMgr.ProcessQueue();
+    UpdateSummaryBar();
+    return result;
+}
+
 void AddUrlsFromInput() {
     wchar_t urlBuf[65536] = { 0 };
     GetWindowTextW(g_hEditUrl, urlBuf, 65536);
@@ -671,15 +954,6 @@ void AddUrlsFromInput() {
         }
     }
 
-    // Safety check: verify yt-dlp.exe, deno.exe, and ffmpeg.exe exist before creating downloads
-    std::wstring missing;
-    if (!Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing)) {
-        std::wstring msg = L"Cannot start download. Required files missing:\n" + missing +
-                           L"\nPlease place them into the AVD folder or install them to your system PATH.";
-        MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Required Files Missing", MB_ICONERROR);
-        return;
-    }
-
     std::vector<std::wstring> urls = Utils::ExtractAllUrls(text);
     if (urls.empty()) {
         MessageBoxW(g_hMainWnd, L"No valid video URLs found.\nPlease enter or paste valid URLs (e.g. https://...)\nor import a .txt file containing links.", L"AVD", MB_ICONWARNING);
@@ -687,139 +961,18 @@ void AddUrlsFromInput() {
         return;
     }
 
-    // Read Save Folder (case-insensitive & default toggle aware)
-    std::wstring saveFolder;
-    if (Button_GetCheck(g_hChkDefaultFolder) == BST_CHECKED) {
-        saveFolder = g_configMgr.GetDefaultDownloadFolder();
-    } else {
-        wchar_t folderBuf[MAX_PATH] = { 0 };
-        GetWindowTextW(g_hEditFolder, folderBuf, MAX_PATH);
-        saveFolder = Utils::NormalizePath(folderBuf);
-        if (saveFolder.empty() || Utils::PathsEqual(saveFolder, g_configMgr.GetDefaultDownloadFolder())) {
-            saveFolder = g_configMgr.GetDefaultDownloadFolder();
-        }
-    }
-    Utils::EnsureDirectoryExists(saveFolder);
-    g_configMgr.GetConfig().downloadFolder = saveFolder;
-
-    // Read Format
-    int formatCode = ComboBox_GetCurSel(g_hComboFormat);
-    if (formatCode < 0) formatCode = 0;
-    g_configMgr.GetConfig().format = formatCode;
-
-    // Read Autonaming
-    bool autonaming = (Button_GetCheck(g_hChkAutoname) == BST_CHECKED);
-    g_configMgr.GetConfig().autonaming = autonaming;
-
-    wchar_t autoBuf[256] = { 0 };
-    GetWindowTextW(g_hEditAutoname, autoBuf, 256);
-    std::wstring autonameVal = Utils::Trim(autoBuf);
-    // If autonaming field is empty, fallback safely to "video1"
-    if (autonameVal.empty()) {
-        autonameVal = L"video1";
-        SetWindowTextW(g_hEditAutoname, L"video1");
+    std::vector<ExternalDownloadRequest> requests;
+    requests.reserve(urls.size());
+    for (const auto& u : urls) {
+        ExternalDownloadRequest req;
+        req.url = u;
+        requests.push_back(std::move(req));
     }
 
-    if (autonaming) {
-        // Smart initial autoname formatting (e.g. "Guide video" -> "Guide video 1")
-        autonameVal = Utils::PrepareInitialAutoname(autonameVal);
+    ExternalQueueResult res = EnqueueDownloadRequests(requests, true);
+    if (!res.missingPrereqs) {
+        SetWindowTextW(g_hEditUrl, L"");
     }
-
-    // Process each URL
-    for (const auto& url : urls) {
-        // 1. Check if this URL is already downloading or queued (e.g. user pressed Ctrl+V multiple times)
-        // If yes, ignore duplicate and do not add to queue
-        if (g_queueMgr.IsUrlActiveOrQueued(url)) {
-            continue;
-        }
-
-        // 2. Check if this link was already downloaded (or previously recorded in history)
-        auto existing = g_queueMgr.FindExistingItemByUrl(url);
-        if (existing) {
-            // Check if file actually exists on disk before doing anything
-            if (!existing->fullPath.empty() && Utils::FileExists(existing->fullPath)) {
-                // File exists on disk!
-                // "if user inserts link which already was downloaded (file name is not matter, it could be named abc123
-                // and user puts same link but names it bbb333 program will just rename already downloaded file with same
-                // link and show like it was just downloaded to what user written) so it not wastes time to download same files"
-                std::wstring desiredName;
-                if (autonaming) {
-                    desiredName = Utils::SanitizeFilename(autonameVal);
-                    autonameVal = Utils::IncrementAutoname(autonameVal);
-                }
-
-                if (!desiredName.empty()) {
-                    std::wstring ext = Utils::GetFileExtension(existing->fullPath);
-                    std::wstring newFinalName = desiredName;
-                    if (!ext.empty() && Utils::GetFileExtension(newFinalName).empty()) {
-                        newFinalName += ext;
-                    }
-                    std::wstring newFullPath = existing->saveDirectory + L"\\" + newFinalName;
-
-                    int dupIndex = 1;
-                    while (Utils::FileExists(newFullPath) && _wcsicmp(newFullPath.c_str(), existing->fullPath.c_str()) != 0) {
-                        newFinalName = desiredName + L" (" + std::to_wstring(dupIndex++) + L")" + ext;
-                        newFullPath = existing->saveDirectory + L"\\" + newFinalName;
-                    }
-
-                    if (_wcsicmp(newFullPath.c_str(), existing->fullPath.c_str()) != 0) {
-                        if (MoveFileW(existing->fullPath.c_str(), newFullPath.c_str())) {
-                            existing->fullPath = newFullPath;
-                            existing->finalFilename = newFinalName;
-                            existing->displayTitle = desiredName;
-                        }
-                    } else {
-                        existing->displayTitle = desiredName;
-                    }
-                }
-
-                existing->status = ItemStatus::Completed;
-                existing->statusText = L"Completed";
-                existing->speedEtaStr = L"Done";
-                existing->progress = 100.0f;
-                existing->dateAdded = Utils::GetCurrentDateTimeString();
-
-                UpdateListViewRow(existing->id);
-                continue;
-            } else {
-                // File is missing on disk! Remove missing file from history completely before fresh download!
-                int deadId = existing->id;
-                g_queueMgr.DeleteItem(deadId, false);
-                SyncHistoryFile();
-                // Proceed below to download fresh
-            }
-        }
-
-        // 3. Add fresh download item to queue
-        std::wstring customName;
-        if (autonaming) {
-            customName = Utils::SanitizeFilename(autonameVal);
-            autonameVal = Utils::IncrementAutoname(autonameVal);
-        } else {
-            // For direct HLS / video stream URLs, extract clean title (e.g. htez6.mp4:hls:manifest.m3u8 -> htez6)
-            customName = Utils::ExtractCleanTitleFromUrl(url);
-        }
-
-        g_queueMgr.AddItem(url, customName, formatCode, saveFolder);
-    }
-
-    g_cardListView.Refresh();
-
-    if (autonaming) {
-        SetWindowTextW(g_hEditAutoname, autonameVal.c_str());
-        g_configMgr.GetConfig().autonameValue = autonameVal;
-    }
-
-    // Save configuration and sync history
-    g_configMgr.SaveConfig();
-    SyncHistoryFile();
-
-    // Clear URL input
-    SetWindowTextW(g_hEditUrl, L"");
-
-    // Start queue processing
-    g_queueMgr.ProcessQueue();
-    UpdateSummaryBar();
 }
 
 void HandleCtrlVPressed() {
@@ -975,7 +1128,9 @@ void DrawDepBadge(DRAWITEMSTRUCT* pDIS) {
     RECT rc = pDIS->rcItem;
 
     DepItem item;
-    if (pDIS->CtlID == IDC_BTN_DEP_YTDLP) {
+    if (pDIS->CtlID == IDC_BTN_DEP_AVD) {
+        item = g_depChecker.GetAvd();
+    } else if (pDIS->CtlID == IDC_BTN_DEP_YTDLP) {
         item = g_depChecker.GetYtDlp();
     } else if (pDIS->CtlID == IDC_BTN_DEP_DENO) {
         item = g_depChecker.GetDeno();
@@ -1062,10 +1217,12 @@ void DrawDepBadge(DRAWITEMSTRUCT* pDIS) {
 }
 
 void UpdateDepTooltips() {
+    auto avd = g_depChecker.GetAvd();
     auto ytdlp = g_depChecker.GetYtDlp();
     auto deno = g_depChecker.GetDeno();
     auto ffmpeg = g_depChecker.GetFFmpeg();
 
+    UpdateControlTooltip(g_hTooltip, g_hBtnDepAvd, avd.tooltipText.c_str());
     UpdateControlTooltip(g_hTooltip, g_hBtnDepYtDlp, ytdlp.tooltipText.c_str());
     UpdateControlTooltip(g_hTooltip, g_hBtnDepDeno, deno.tooltipText.c_str());
     UpdateControlTooltip(g_hTooltip, g_hBtnDepFFmpeg, ffmpeg.tooltipText.c_str());
@@ -1103,7 +1260,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DRAWITEM: {
             DRAWITEMSTRUCT* pDIS = (DRAWITEMSTRUCT*)lParam;
-            if (pDIS && (pDIS->CtlID == IDC_BTN_DEP_YTDLP || pDIS->CtlID == IDC_BTN_DEP_DENO || pDIS->CtlID == IDC_BTN_DEP_FFMPEG)) {
+            if (pDIS && (pDIS->CtlID == IDC_BTN_DEP_AVD || pDIS->CtlID == IDC_BTN_DEP_YTDLP || pDIS->CtlID == IDC_BTN_DEP_DENO || pDIS->CtlID == IDC_BTN_DEP_FFMPEG)) {
                 DrawDepBadge(pDIS);
                 return TRUE;
             }
@@ -1112,7 +1269,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_SETCURSOR: {
             HWND hCtrl = (HWND)wParam;
-            if (hCtrl == g_hBtnDepYtDlp || hCtrl == g_hBtnDepDeno || hCtrl == g_hBtnDepFFmpeg) {
+            if (hCtrl == g_hBtnDepAvd || hCtrl == g_hBtnDepYtDlp || hCtrl == g_hBtnDepDeno || hCtrl == g_hBtnDepFFmpeg) {
                 SetCursor(LoadCursor(NULL, IDC_HAND));
                 return TRUE;
             }
@@ -1388,6 +1545,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     break;
                 }
 
+                case IDC_BTN_DEP_AVD:
                 case IDC_BTN_DEP_YTDLP:
                 case IDC_BTN_DEP_DENO:
                 case IDC_BTN_DEP_FFMPEG:
@@ -1411,6 +1569,10 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     g_configMgr.GetConfig().autoCheckUpdates = checked;
                     g_configMgr.SaveConfig();
                     if (checked) {
+                        if (g_hBtnCheckUpdates) {
+                            EnableWindow(g_hBtnCheckUpdates, FALSE);
+                            SetWindowTextW(g_hBtnCheckUpdates, L"Checking...");
+                        }
                         g_depChecker.StartCheckAsync(true);
                     }
                     break;
@@ -1420,6 +1582,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_AVD_DEP_UPDATE: {
+            if (g_hBtnDepAvd) InvalidateRect(g_hBtnDepAvd, NULL, TRUE);
             if (g_hBtnDepYtDlp) InvalidateRect(g_hBtnDepYtDlp, NULL, TRUE);
             if (g_hBtnDepDeno) InvalidateRect(g_hBtnDepDeno, NULL, TRUE);
             if (g_hBtnDepFFmpeg) InvalidateRect(g_hBtnDepFFmpeg, NULL, TRUE);
@@ -1454,6 +1617,39 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        case WM_COPYDATA: {
+            const COPYDATASTRUCT* pCds = (const COPYDATASTRUCT*)lParam;
+            if (pCds && pCds->dwData == AVD_COPYDATA_MAGIC && pCds->lpData && pCds->cbData > 0 && pCds->cbData <= 1048576) {
+                std::string payload((const char*)pCds->lpData, (size_t)pCds->cbData);
+                std::vector<ExternalDownloadRequest> reqs;
+                if (ExternalIPC::ParseDownloadJson(payload, reqs) && !reqs.empty()) {
+                    auto res = EnqueueDownloadRequests(reqs, false);
+                    if (res.queuedCount > 0) {
+                        GentleNotifyTaskbar(hWnd);
+                    }
+                }
+                return TRUE;
+            }
+            return FALSE;
+        }
+
+        case WM_AVD_EXTERNAL_ADD: {
+            auto task = g_httpServer.TakePendingTask((uint64_t)wParam);
+            if (task) {
+                ExternalQueueResult res = EnqueueDownloadRequests(task->requests, false);
+                {
+                    std::lock_guard<std::mutex> lock(task->mutex);
+                    task->result = std::move(res);
+                    task->completed = true;
+                }
+                task->cv.notify_one();
+                if (task->result.queuedCount > 0) {
+                    GentleNotifyTaskbar(hWnd);
+                }
+            }
+            return 0;
+        }
+
         case WM_CLOSE: {
             int active = 0, queued = 0, completed = 0;
             g_queueMgr.GetCounts(active, queued, completed);
@@ -1469,6 +1665,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_DESTROY: {
+            g_httpServer.Stop();
             RemoveWindowSubclass(g_hEditUrl, EditUrlSubclassProc, 1);
             if (g_hFontNormal) DeleteObject(g_hFontNormal);
             if (g_hFontBold) DeleteObject(g_hFontBold);

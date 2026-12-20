@@ -3,6 +3,7 @@
 
 #include "dep_checker.h"
 #include "utils.h"
+#include "../res/resource.h"
 #include <winhttp.h>
 #include <thread>
 #include <sstream>
@@ -102,6 +103,13 @@ void DepItem::AppendLog(const std::wstring& line) {
 }
 
 DepChecker::DepChecker() {
+    m_avd.id = L"avd";
+    m_avd.name = L"AVD";
+    m_avd.description = L"AVD desktop application";
+    m_avd.localVersion = AVD_VERSION_WSTR;
+    m_avd.state = DepState::Latest;
+    m_avd.badgeText = L"AVD: v" AVD_VERSION_WSTR;
+
     m_ytDlp.id = L"ytdlp";
     m_ytDlp.name = L"yt-dlp";
     m_ytDlp.description = L"Core video/audio extraction engine";
@@ -125,6 +133,11 @@ void DepChecker::Init(HWND hNotifyWnd, UINT notifyMsg, const std::wstring& appDi
     m_hNotifyWnd = hNotifyWnd;
     m_notifyMsg = notifyMsg;
     m_appDir = appDir;
+}
+
+DepItem DepChecker::GetAvd() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_avd;
 }
 
 DepItem DepChecker::GetYtDlp() {
@@ -588,11 +601,82 @@ void DepChecker::CheckLocalFFmpeg() {
     m_ffmpeg.AppendLog(L"Local binary found: " + comp.path + L" (Version: " + ver + L")");
 }
 
+void DepChecker::CheckLocalAvd() {
+    wchar_t exeBuf[MAX_PATH] = { 0 };
+    DWORD len = GetModuleFileNameW(NULL, exeBuf, MAX_PATH);
+    std::wstring exePath = (len > 0 && len < MAX_PATH) ? std::wstring(exeBuf) : (m_appDir + L"\\AVD.exe");
+
+    m_avd.inProgramFolder = true;
+    m_avd.isSubfolder = false;
+    m_avd.inSystemPath = false;
+    m_avd.hasBoth = false;
+    m_avd.candidateCount = 1;
+    m_avd.parentDir = m_appDir;
+    m_avd.localPath = exePath;
+    m_avd.localVersion = AVD_VERSION_WSTR;
+    m_avd.locationDesc = L"• Location: " + exePath + L" [Running Application]";
+    m_avd.state = DepState::Latest;
+    m_avd.badgeText = L"AVD: v" AVD_VERSION_WSTR;
+    m_avd.tooltipText = L"AVD - Advanced Video Downloader (v" AVD_VERSION_WSTR L")\n"
+                        L"• Status: Ready\n"
+                        + m_avd.locationDesc + L"\n"
+                        L"• Click to view version info and check GitHub releases.";
+    m_avd.AppendLog(L"Current application binary: " + exePath + L" (Version: " AVD_VERSION_WSTR L")");
+}
+
 void DepChecker::CheckLocalAll() {
     std::lock_guard<std::mutex> lock(m_mutex);
+    CheckLocalAvd();
     CheckLocalYtDlp();
     CheckLocalDeno();
     CheckLocalFFmpeg();
+}
+
+void DepChecker::CheckOnlineAvd() {
+    std::vector<std::wstring> logs;
+    logs.push_back(L"Starting online release check for AVD...");
+    auto resA = FetchGitHubLatestRelease(L"AnarogTheDragon/Advanced-Video-Downloader", &logs);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& line : logs) {
+            m_avd.AppendLog(line);
+        }
+        m_avd.lastCheckTime = GetTickCount();
+        if (resA.success) {
+            m_avd.lastCheckError.clear();
+            std::string aTag = resA.tagName;
+            if (!aTag.empty() && (aTag[0] == 'v' || aTag[0] == 'V')) {
+                aTag = aTag.substr(1);
+            }
+            std::wstring wATag(aTag.begin(), aTag.end());
+            m_avd.latestVersion = wATag;
+            if (CompareSemver(m_avd.localVersion, wATag) < 0) {
+                m_avd.state = DepState::Outdated;
+                m_avd.badgeText = L"AVD: New " + wATag;
+                m_avd.tooltipText = L"AVD: Update Available! (v" + m_avd.localVersion + L" -> v" + wATag + L")\n"
+                                    L"• Status: Yellow (New GitHub release available)\n"
+                                    + m_avd.locationDesc + L"\n"
+                                    L"• Click this badge to download the latest release.";
+                m_avd.AppendLog(L"Status updated: Update available (Installed " + m_avd.localVersion + L" < Latest " + wATag + L")");
+            } else {
+                m_avd.state = DepState::Latest;
+                m_avd.badgeText = L"AVD: v" + m_avd.localVersion;
+                m_avd.tooltipText = L"AVD: Latest Version in Use (v" + m_avd.localVersion + L")\n"
+                                    L"• Status: Green (Up to date)\n"
+                                    + m_avd.locationDesc + L"\n"
+                                    L"• Click to view release details.";
+                m_avd.AppendLog(L"Status updated: Up to date (" + m_avd.localVersion + L")");
+            }
+        } else {
+            m_avd.lastCheckError = resA.errorMessage;
+            m_avd.AppendLog(L"Check completed with error: " + resA.errorMessage);
+            m_avd.tooltipText = L"AVD - Advanced Video Downloader (v" + m_avd.localVersion + L")\n"
+                                L"• Status: Ready\n"
+                                + m_avd.locationDesc + L"\n"
+                                L"• ⚠ Online check failed: " + resA.errorMessage + L"\n"
+                                L"• Click to view details or retry.";
+        }
+    }
 }
 
 void DepChecker::CheckOnlineYtDlp() {
@@ -613,7 +697,7 @@ void DepChecker::CheckOnlineYtDlp() {
                 std::wstring locInfo = m_ytDlp.locationDesc;
                 if (CompareDateVersion(m_ytDlp.localVersion, wYTag) < 0) {
                     m_ytDlp.state = DepState::Outdated;
-                    m_ytDlp.badgeText = L"yt-dlp: " + m_ytDlp.localVersion + L" (Update: " + wYTag + L")";
+                    m_ytDlp.badgeText = L"yt-dlp: New " + wYTag;
                     m_ytDlp.tooltipText = L"yt-dlp: Update Available! (" + m_ytDlp.localVersion + L" -> " + wYTag + L")\n"
                                           L"• Status: Yellow (Not last version)\n"
                                           + locInfo + L"\n"
@@ -665,7 +749,7 @@ void DepChecker::CheckOnlineDeno() {
                 std::wstring locInfo = m_deno.locationDesc;
                 if (CompareSemver(m_deno.localVersion, wDTag) < 0) {
                     m_deno.state = DepState::Outdated;
-                    m_deno.badgeText = L"Deno: " + m_deno.localVersion + L" (New: " + wDTag + L")";
+                    m_deno.badgeText = L"Deno: New " + wDTag;
                     m_deno.tooltipText = L"Deno: Update Available! (" + m_deno.localVersion + L" -> " + wDTag + L")\n"
                                           L"• Status: Yellow (Not last version)\n"
                                           + locInfo + L"\n"
@@ -717,7 +801,7 @@ void DepChecker::CheckOnlineFFmpeg() {
                 std::wstring locInfo = m_ffmpeg.locationDesc;
                 if (CompareSemver(m_ffmpeg.localVersion, wFTag) < 0) {
                     m_ffmpeg.state = DepState::Outdated;
-                    m_ffmpeg.badgeText = L"FFmpeg: " + m_ffmpeg.localVersion + L" (New: " + wFTag + L")";
+                    m_ffmpeg.badgeText = L"FFmpeg: New " + wFTag;
                     m_ffmpeg.tooltipText = L"FFmpeg: Update Available (" + m_ffmpeg.localVersion + L" -> " + wFTag + L")\n"
                                            L"• Status: Yellow (Not last version, but installed and working)\n"
                                            + locInfo + L"\n"
@@ -748,25 +832,30 @@ void DepChecker::CheckOnlineFFmpeg() {
 }
 
 void DepChecker::FetchOnlineVersions() {
-    // Run all 3 component checks concurrently in parallel threads to eliminate sequential waiting
+    // Run all 4 component & app checks concurrently in parallel threads to eliminate sequential waiting
+    m_isCheckingAvd = true;
     m_isCheckingYtDlp = true;
     m_isCheckingDeno = true;
     m_isCheckingFFmpeg = true;
+    std::thread t0([this]() { CheckOnlineAvd(); m_isCheckingAvd = false; });
     std::thread t1([this]() { CheckOnlineYtDlp(); m_isCheckingYtDlp = false; });
     std::thread t2([this]() { CheckOnlineDeno(); m_isCheckingDeno = false; });
     std::thread t3([this]() { CheckOnlineFFmpeg(); m_isCheckingFFmpeg = false; });
+    t0.join();
     t1.join();
     t2.join();
     t3.join();
 }
 
 void DepChecker::StartCheckAsync(bool allowOnline, HWND hExtraNotifyWnd) {
-    if (m_isChecking) return;
-    m_isChecking = true;
+    if (m_isChecking.exchange(true)) return;
 
     std::thread([this, allowOnline, hExtraNotifyWnd]() {
         // Step 1: Local checks (instant ~50ms, zero network traffic, MITM-safe)
         CheckLocalAll();
+        if (!allowOnline) {
+            m_isChecking = false;
+        }
         if (m_hNotifyWnd && m_notifyMsg) {
             PostMessageW(m_hNotifyWnd, m_notifyMsg, 0, 0);
         }
@@ -777,6 +866,8 @@ void DepChecker::StartCheckAsync(bool allowOnline, HWND hExtraNotifyWnd) {
         // Step 2: Online GitHub check (ONLY when explicitly requested/enabled)
         if (allowOnline) {
             FetchOnlineVersions();
+            // Clear m_isChecking BEFORE posting so UI thread never observes stale IsChecking() == true
+            m_isChecking = false;
             if (m_hNotifyWnd && m_notifyMsg) {
                 PostMessageW(m_hNotifyWnd, m_notifyMsg, 1, 0);
             }
@@ -784,25 +875,29 @@ void DepChecker::StartCheckAsync(bool allowOnline, HWND hExtraNotifyWnd) {
                 PostMessageW(hExtraNotifyWnd, m_notifyMsg, 1, 0);
             }
         }
-        m_isChecking = false;
     }).detach();
 }
 
 void DepChecker::StartCheckSingleAsync(int ctlId, HWND hNotifyWnd) {
     // Guard against duplicate thread spawning if user clicks repeatedly
-    if (ctlId == 1040 /* IDC_BTN_DEP_YTDLP */) {
+    if (ctlId == IDC_BTN_DEP_AVD) {
+        if (m_isCheckingAvd.exchange(true)) return;
+    } else if (ctlId == IDC_BTN_DEP_YTDLP) {
         if (m_isCheckingYtDlp.exchange(true)) return;
-    } else if (ctlId == 1041 /* IDC_BTN_DEP_DENO */) {
+    } else if (ctlId == IDC_BTN_DEP_DENO) {
         if (m_isCheckingDeno.exchange(true)) return;
     } else {
         if (m_isCheckingFFmpeg.exchange(true)) return;
     }
 
     std::thread([this, ctlId, hNotifyWnd]() {
-        if (ctlId == 1040 /* IDC_BTN_DEP_YTDLP */) {
+        if (ctlId == IDC_BTN_DEP_AVD) {
+            CheckOnlineAvd();
+            m_isCheckingAvd = false;
+        } else if (ctlId == IDC_BTN_DEP_YTDLP) {
             CheckOnlineYtDlp();
             m_isCheckingYtDlp = false;
-        } else if (ctlId == 1041 /* IDC_BTN_DEP_DENO */) {
+        } else if (ctlId == IDC_BTN_DEP_DENO) {
             CheckOnlineDeno();
             m_isCheckingDeno = false;
         } else {
@@ -810,10 +905,10 @@ void DepChecker::StartCheckSingleAsync(int ctlId, HWND hNotifyWnd) {
             m_isCheckingFFmpeg = false;
         }
 
-        if (hNotifyWnd) {
+        if (hNotifyWnd && m_notifyMsg) {
             PostMessageW(hNotifyWnd, m_notifyMsg, 1, 0);
         }
-        if (m_hNotifyWnd && m_hNotifyWnd != hNotifyWnd) {
+        if (m_hNotifyWnd && m_hNotifyWnd != hNotifyWnd && m_notifyMsg) {
             PostMessageW(m_hNotifyWnd, m_notifyMsg, 1, 0);
         }
     }).detach();

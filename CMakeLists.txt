@@ -22,6 +22,7 @@ set(SOURCES
     src/dep_checker.cpp
     src/config.cpp
     src/utils.cpp
+    src/external_ipc.cpp
     ${RESOURCES}
 )
 
@@ -48,6 +49,7 @@ target_link_libraries(AVD PRIVATE
     uuid
     comdlg32
     winhttp
+    ws2_32
 )
 
 # Output directly to project root for portability next to yt-dlp.exe and deno.exe
@@ -64,6 +66,7 @@ add_executable(test_dep_checker
     src/utils.cpp
 )
 target_include_directories(test_dep_checker PRIVATE src)
+target_compile_options(test_dep_checker PRIVATE -UNDEBUG)
 target_link_libraries(test_dep_checker PRIVATE
     comctl32
     shlwapi
@@ -79,8 +82,10 @@ add_executable(test_runner
     src/queue_manager.cpp
     src/config.cpp
     src/utils.cpp
+    src/external_ipc.cpp
 )
 target_include_directories(test_runner PRIVATE src)
+target_compile_options(test_runner PRIVATE -UNDEBUG)
 target_link_libraries(test_runner PRIVATE
     comctl32
     shlwapi
@@ -89,4 +94,5 @@ target_link_libraries(test_runner PRIVATE
     uuid
     comdlg32
     winhttp
+    ws2_32
 )

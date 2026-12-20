@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
 
 A lightweight, portable native **Windows 10 / 11** GUI frontend for **`yt-dlp`**, **`Deno`**, and **`FFmpeg`**.  
-Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI frameworks, zero runtime DLL dependencies, zero Windows Registry writes, and `0%` idle CPU usage.
+Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI frameworks, zero runtime DLL dependencies, HKCU-only `avd://` browser protocol registration (removable via `--unregister-protocol`), and `0%` idle CPU usage.
 
 ---
 
@@ -17,7 +17,7 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 - **Quick Inline Actions & Context Menu**: One-click **Play** (opens in default media player), **Open** (highlights file in Explorer), **Rename**, **Copy Link**, **Info** (full yt-dlp log & diagnostic debug export), **Cancel / Retry**, and **Delete**.
 - **Configurable Concurrency**: Select **1 (Sequential)** up to **4 Parallel** downloads from the UI (`MaxConcurrent` supports `1–8` slots in `config.ini`).
 - **Music-Player Style Pause / Resume Queue**: Toggle **`⏸ Pause Queue`** / **`▶ Resume Queue`** to finish currently active downloads undisturbed while holding queued items until resumed—state persists cleanly across restarts (`QueuePaused`).
-- **Smart Deduplication & File Tracking**: Skips URLs already active/queued; if a previously downloaded file for the same URL still exists on disk and autonaming changes, AVD renames the existing file in-place instead of re-downloading. Detects moved/deleted files automatically.
+- **Smart Deduplication & Collision-Free Saving**: Skips URLs already active/queued; downloads inside isolated per-job temp folders before atomic collision-free moves (`video (1).mp4`, `video (2).mp4`) so distinct streams never overwrite or falsely skip existing files. Dotted titles and full format extensions are always preserved, and duplicate URLs support safe in-place renaming.
 
 ### Fast URL Ingestion & Smart Autonaming
 - **Multi-Source Batch Queueing**: Enter/paste URLs directly, click **Paste**, press `Ctrl+V` outside edit boxes with **Auto-queue on Ctrl+V** enabled (never interferes with normal pasting inside URL, Autoname, or Folder text boxes), drag & drop `.txt` files onto the window, or click **Import .txt...**.
@@ -31,11 +31,14 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ### Portable Architecture & Windows Safety
 - **Zero-Bloat Portability**: Stores settings and download history locally in `config.ini` and `history.ini` beside `AVD.exe`, and routes temporary fragments and Deno caches into a local `temp/` folder (`DENO_DIR`).
 - **Isolated Child Process Environment**: Builds an isolated Unicode environment block (`PYTHONIOENCODING=utf-8`, `PYTHONUTF8=1`, `DENO_DIR`, prepended component directories) without mutating your system `PATH`.
-- **Windows Path & Filename Defense**: Inspects application and save folders for `MAX_PATH` hazards, trailing dots/spaces, non-ASCII characters, and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`), while sanitizing generated filenames automatically.
+- **Windows Path & Filename Defense**: Inspects application and save folders for `MAX_PATH` hazards, trailing dots/spaces, and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`), while preserving normal punctuation (`_`, `.`, `'`, `-`, `( )`, `[ ]`, `&`, `%`, Unicode) in filenames and folders.
 - **Process Tree Quarantine**: Cancelling an item terminates `yt-dlp.exe` along with spawned `deno.exe` / `ffmpeg.exe` child processes cleanly via `taskkill /F /T /PID`.
 
+### Browser Extension & External IPC Integration
+- **`avd://` Protocol & Loopback HTTP Bridge (`127.0.0.1:45890`)**: Registers per-user `HKCU\Software\Classes\avd` (`--unregister-protocol` to remove) and hosts a local loopback HTTP endpoint (`/ping`, `/queue`) with extension support (`url`, `title`, `format`, `referer`) so browser extensions and external tools can send links directly to AVD.
+
 ### Component Status, Asynchronous Updates & Diagnostics
-- **Status Pills (`yt-dlp`, `Deno`, `FFmpeg`)**: Live color-coded indicators (**Green** up to date, **Yellow** update available, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and troubleshooting logs.
+- **Status Pills (`AVD`, `yt-dlp`, `Deno`, `FFmpeg`)**: Two-row bottom status bar with dedicated version pill for AVD itself plus live color-coded indicators (**Green** up to date, **Yellow** update available, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and troubleshooting logs.
 - **Manual Check-Only Control & Anti-MITM Default**: **Auto-check updates** is disabled by default; click **`🔄 Check Updates`** (or **Check for Updates** inside a component dialog) to query GitHub Releases via WinHTTP with fail-fast timeouts and explicit diagnostics for HTTP `403` rate limits, `404`, `5xx`, DNS, or timeouts.
 - **Non-Freezing Updates with File-Lock Protection**: Runs `yt-dlp -U` and `deno upgrade` asynchronously in background threads (blocks updates while downloads are active to prevent Windows file-lock corruption) and maintains bounded per-component logs with one-click copy.
 
@@ -59,8 +62,8 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ## Installation
 
 ### Option 1: Download Pre-Built Release (Recommended)
-1. Download **`AVD-v1.0.0-win64.zip`** (or standalone **`AVD.exe`**) from the [**Latest Release**](https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/latest).
-2. Extract to any portable folder on Windows 10/11 (e.g., `C:\Tools\AVD`).
+1. Download **`AVD.exe`** from the [**Latest Release**](https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/latest).
+2. Place it in any portable folder on Windows 10/11 (e.g., `C:\Tools\AVD`).
 3. Ensure **`yt-dlp.exe`**, **`deno.exe`**, and **`ffmpeg.exe`** are placed next to `AVD.exe` or accessible in your Windows `PATH`.
 4. Run **`AVD.exe`**. Downloaded media saves by default to `Downloads\` next to `AVD.exe` unless you choose a custom folder.
 
@@ -100,6 +103,7 @@ Advanced-Video-Downloader/
 │   ├── queue_manager.cpp     # Concurrent worker pool, pipe parsing, pause & taskkill cancellation
 │   ├── dep_checker.cpp       # Component resolver, WinHTTP GitHub checks, async self-updaters
 │   ├── dialogs.cpp           # Rename, Download Info/Debug export & Component Status dialogs
+│   ├── external_ipc.cpp      # Loopback HTTP server (127.0.0.1:45890), avd:// parser & HKCU keys
 │   ├── config.cpp            # Portable config.ini & history.ini serialization
 │   └── utils.cpp             # Path audit (MAX_PATH/DOS checks), sanitization, isolated env blocks
 ├── res/

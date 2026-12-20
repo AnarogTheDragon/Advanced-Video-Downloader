@@ -63,6 +63,45 @@ std::wstring GetFileExtension(const std::wstring& path) {
     return L"";
 }
 
+std::wstring EnsureFileExtension(const std::wstring& filename, const std::wstring& ext) {
+    if (ext.empty()) return filename;
+    std::wstring normExt = (ext[0] == L'.') ? ext : (L"." + ext);
+    if (filename.length() >= normExt.length() &&
+        _wcsicmp(filename.c_str() + filename.length() - normExt.length(), normExt.c_str()) == 0) {
+        return filename;
+    }
+    std::wstring base = filename;
+    while (!base.empty() && (base.back() == L'.' || base.back() == L' ')) {
+        base.pop_back();
+    }
+    if (base.empty()) base = L"video";
+    return base + normExt;
+}
+
+std::wstring StripFileExtension(const std::wstring& filename, const std::wstring& ext) {
+    if (ext.empty()) return filename;
+    std::wstring normExt = (ext[0] == L'.') ? ext : (L"." + ext);
+    if (filename.length() >= normExt.length() &&
+        _wcsicmp(filename.c_str() + filename.length() - normExt.length(), normExt.c_str()) == 0) {
+        return filename.substr(0, filename.length() - normExt.length());
+    }
+    return filename;
+}
+
+bool IsKnownMediaExtension(const std::wstring& ext) {
+    if (ext.empty()) return false;
+    std::wstring norm = (ext[0] == L'.') ? ext : (L"." + ext);
+    static const wchar_t* KNOWN_EXTS[] = {
+        L".mp4", L".mkv", L".webm", L".mov", L".avi", L".flv", L".ts", L".m4v",
+        L".wmv", L".mpg", L".mpeg", L".3gp", L".ogv",
+        L".mp3", L".m4a", L".aac", L".opus", L".ogg", L".wav", L".flac", L".alac", L".wma"
+    };
+    for (const wchar_t* k : KNOWN_EXTS) {
+        if (_wcsicmp(norm.c_str(), k) == 0) return true;
+    }
+    return false;
+}
+
 std::wstring GetFilenameFromPath(const std::wstring& path) {
     size_t slash = path.find_last_of(L"\\/");
     if (slash != std::wstring::npos) {
@@ -209,8 +248,23 @@ bool IsSameUrl(const std::wstring& u1, const std::wstring& u2) {
     while (!s1.empty() && s1.back() == L'/') s1.pop_back();
     while (!s2.empty() && s2.back() == L'/') s2.pop_back();
     if (s1.length() != s2.length()) return false;
+
+    auto getAuthorityEnd = [](const std::wstring& s) -> size_t {
+        size_t schemePos = s.find(L"://");
+        size_t hostStart = (schemePos != std::wstring::npos) ? (schemePos + 3) : 0;
+        size_t pathStart = s.find_first_of(L"/?#", hostStart);
+        return (pathStart != std::wstring::npos) ? pathStart : s.length();
+    };
+    size_t authEnd1 = getAuthorityEnd(s1);
+    size_t authEnd2 = getAuthorityEnd(s2);
+    if (authEnd1 != authEnd2) return false;
+
     for (size_t i = 0; i < s1.length(); ++i) {
-        if (towlower(s1[i]) != towlower(s2[i])) return false;
+        if (i < authEnd1) {
+            if (towlower(s1[i]) != towlower(s2[i])) return false;
+        } else {
+            if (s1[i] != s2[i]) return false;
+        }
     }
     return true;
 }
@@ -276,55 +330,76 @@ std::wstring SanitizeFilename(const std::wstring& name) {
     std::wstring result;
     result.reserve(trimmed.length());
 
-    // Keep only basic universal characters: a-z, A-Z, 0-9, .
-    // Replace all other characters with '_'
+    // Preserve standard Windows filename symbols (spaces, _ . ' - ( ) [ ] , @ & + = ! # $ % ^ ~ ; { }, Unicode).
+    // Only normalize ASCII double quotes '"' -> '\'' (NTFS forbids '"'), replace OS-illegal < > : / \ | ? * with '_',
+    // convert tab/newline whitespace controls into spaces, and strip other control chars (< 32).
+    bool lastWasIllegalUnder = false;
     for (wchar_t ch : trimmed) {
-        bool isBasic = (ch >= L'a' && ch <= L'z') ||
-                       (ch >= L'A' && ch <= L'Z') ||
-                       (ch >= L'0' && ch <= L'9') ||
-                       (ch == L'.');
-        if (isBasic) {
-            result.push_back(ch);
+        if (ch == L'\t' || ch == L'\r' || ch == L'\n') {
+            result.push_back(L' ');
+            lastWasIllegalUnder = false;
+        } else if (ch < 32) {
+            lastWasIllegalUnder = false;
+        } else if (ch == L'\"') {
+            result.push_back(L'\'');
+            lastWasIllegalUnder = false;
+        } else if (ch == L'<' || ch == L'>' || ch == L':' ||
+                   ch == L'/' || ch == L'\\' || ch == L'|' ||
+                   ch == L'?' || ch == L'*') {
+            if (!lastWasIllegalUnder && (result.empty() || result.back() != L'_')) {
+                result.push_back(L'_');
+            }
+            lastWasIllegalUnder = true;
         } else {
-            result.push_back(L'_');
+            result.push_back(ch);
+            lastWasIllegalUnder = false;
         }
     }
 
-    // Collapse multiple consecutive underscores
+    // Collapse runs of consecutive spaces into a single space while preserving intentional underscores
     std::wstring collapsed;
     collapsed.reserve(result.length());
-    bool prevUnder = false;
+    bool prevSpace = false;
     for (wchar_t ch : result) {
-        if (ch == L'_') {
-            if (!prevUnder) {
+        if (ch == L' ') {
+            if (!prevSpace) {
                 collapsed.push_back(ch);
-                prevUnder = true;
+                prevSpace = true;
             }
         } else {
             collapsed.push_back(ch);
-            prevUnder = false;
+            prevSpace = false;
         }
     }
     result = collapsed;
 
-    // Remove leading/trailing dots and underscores
-    size_t start = result.find_first_not_of(L"._");
+    // Strip leading/trailing spaces and dots (Windows Win32 API strips trailing dots/spaces)
+    size_t start = result.find_first_not_of(L" .");
     if (start == std::wstring::npos) return L"video1";
-    size_t end = result.find_last_not_of(L"._");
+    size_t end = result.find_last_not_of(L" .");
     result = result.substr(start, end - start + 1);
 
-    // Enforce max safe length (150 chars) to prevent filesystem path overflows
+    // If all characters were stripped or replaced solely by illegal-char underscores/dots/spaces
+    if (result.find_first_not_of(L"._ ") == std::wstring::npos) {
+        return L"video1";
+    }
+
+    // Enforce max safe stem length (150 chars) to prevent MAX_PATH overflows
     if (result.length() > 150) {
         result = result.substr(0, 150);
-        while (!result.empty() && (result.back() == L'.' || result.back() == L'_')) {
+        while (!result.empty() && (result.back() == L'.' || result.back() == L' ')) {
             result.pop_back();
         }
     }
 
-    if (result.empty()) return L"video1";
+    if (result.empty() || result.find_first_not_of(L"._ ") == std::wstring::npos) {
+        return L"video1";
+    }
 
-    // Check Windows reserved device names
-    std::wstring upper = result;
+    // Check Windows reserved DOS device names (applies to stem before the first dot, case-insensitive)
+    size_t firstDot = result.find_first_of(L'.');
+    std::wstring basePart = Trim((firstDot != std::wstring::npos) ? result.substr(0, firstDot) : result);
+    std::wstring upper = basePart;
     for (auto& c : upper) c = towupper(c);
     const wchar_t* reserved[] = {
         L"CON", L"PRN", L"AUX", L"NUL",
@@ -393,78 +468,106 @@ std::wstring ExtractCleanTitleFromUrl(const std::wstring& url) {
         start = slash + 1;
     }
 
-    if (segments.empty()) return L"";
-
-    // Candidate segment is initially the last segment
-    std::wstring candidate = segments.back();
-
-    // Strip HLS/DASH colon directives like ":hls:manifest.m3u8" or ":hls:..."
-    size_t colonPos = candidate.find(L':');
-    if (colonPos != std::wstring::npos) {
-        std::wstring preColon = candidate.substr(0, colonPos);
-        if (!preColon.empty()) {
-            candidate = preColon;
-        }
+    size_t pathStartIdx = 0;
+    if (lowerU.rfind(L"http://", 0) == 0 || lowerU.rfind(L"https://", 0) == 0) {
+        // segments[0] is scheme ("http:"/"https:") and segments[1] is host; never use host/scheme as filename
+        pathStartIdx = 2;
     }
+    if (segments.size() <= pathStartIdx) return L"";
 
-    // Check if the segment is a generic playlist/manifest name (e.g. manifest.m3u8, master.m3u8, index.m3u8)
-    auto IsGenericManifest = [](const std::wstring& s) {
-        std::wstring low = s;
-        for (auto& c : low) c = towlower(c);
-        return (low.rfind(L"manifest", 0) == 0 ||
-                low.rfind(L"master", 0) == 0 ||
-                low.rfind(L"index", 0) == 0 ||
-                low.rfind(L"playlist", 0) == 0 ||
-                low.rfind(L"stream", 0) == 0 ||
-                low.rfind(L"chunk", 0) == 0 ||
-                low == L"hls" || low == L"dash");
+    auto StripSegmentDirectivesAndExt = [](std::wstring seg) -> std::wstring {
+        // Strip HLS/DASH colon directives like ":hls:manifest.m3u8"
+        size_t colonPos = seg.find(L':');
+        if (colonPos != std::wstring::npos) {
+            std::wstring preColon = seg.substr(0, colonPos);
+            if (!preColon.empty()) {
+                seg = preColon;
+            }
+        }
+        // Strip common media extensions so generic checks inspect the stem cleanly
+        const wchar_t* exts[] = {
+            L".mp4", L".m3u8", L".mpd", L".webm", L".mkv", L".ts", L".m4v", L".flv", L".avi", L".mov",
+            L".mp3", L".m4a", L".aac", L".ogg", L".wav", L".flac"
+        };
+        for (const wchar_t* e : exts) {
+            size_t elen = wcslen(e);
+            if (seg.length() > elen) {
+                std::wstring tail = seg.substr(seg.length() - elen);
+                for (auto& c : tail) c = towlower(c);
+                if (tail == e) {
+                    seg = seg.substr(0, seg.length() - elen);
+                    break;
+                }
+            }
+        }
+        return seg;
     };
 
-    if (IsGenericManifest(candidate) && segments.size() >= 2) {
-        // Look backwards for a meaningful segment
-        for (int i = (int)segments.size() - 2; i >= 0; --i) {
-            std::wstring prevSeg = segments[i];
-            size_t prevColon = prevSeg.find(L':');
-            if (prevColon != std::wstring::npos) {
-                prevSeg = prevSeg.substr(0, prevColon);
-            }
-            if (!prevSeg.empty() && !IsGenericManifest(prevSeg)) {
-                candidate = prevSeg;
-                break;
-            }
+    auto IsGenericStreamSegment = [](const std::wstring& stem) -> bool {
+        if (stem.empty()) return true;
+        std::wstring low = stem;
+        for (auto& c : low) c = towlower(c);
+
+        const wchar_t* exactGeneric[] = {
+            L"video", L"videos", L"audio", L"media", L"clip", L"clips",
+            L"watch", L"play", L"player", L"embed", L"download", L"downloads",
+            L"file", L"files", L"movie", L"movies", L"out", L"output",
+            L"src", L"source", L"raw", L"orig", L"original", L"default",
+            L"main", L"feed", L"track", L"stream", L"streams",
+            L"hls", L"dash", L"prog_index", L"bipbop", L"v", L"a",
+            L"hd", L"sd", L"ld", L"fhd", L"uhd", L"qhd", L"hdr", L"sdr",
+            L"high", L"medium", L"med", L"low", L"best", L"worst", L"auto",
+            L"2k", L"4k", L"8k", L"h264", L"h265", L"hevc", L"avc", L"avc1",
+            L"vp9", L"av1", L"aac", L"mp3", L"mp4", L"webm", L"m4a"
+        };
+        for (const wchar_t* g : exactGeneric) {
+            if (low == g) return true;
         }
-    }
 
-    // Strip common media extensions from candidate so it doesn't duplicate
-    const wchar_t* exts[] = { L".mp4", L".m3u8", L".mpd", L".webm", L".mkv", L".ts", L".m4v", L".flv", L".avi" };
-    for (const wchar_t* e : exts) {
-        size_t elen = wcslen(e);
-        if (candidate.length() > elen) {
-            std::wstring tail = candidate.substr(candidate.length() - elen);
-            for (auto& c : tail) c = towlower(c);
-            if (tail == e) {
-                candidate = candidate.substr(0, candidate.length() - elen);
-                break;
+        const wchar_t* genericPrefixes[] = {
+            L"manifest", L"master", L"index", L"playlist", L"chunklist", L"chunk", L"segment", L"frag", L"init"
+        };
+        for (const wchar_t* p : genericPrefixes) {
+            if (low.rfind(p, 0) == 0) return true;
+        }
+
+        auto isDigitsOnly = [](const std::wstring& s) -> bool {
+            if (s.empty()) return false;
+            for (wchar_t ch : s) {
+                if (!iswdigit(ch)) return false;
             }
+            return true;
+        };
+        if (low.size() >= 2 && low.back() == L'p' && isDigitsOnly(low.substr(0, low.size() - 1))) return true;
+        if (low.size() >= 2 && low.back() == L'k' && isDigitsOnly(low.substr(0, low.size() - 1))) return true;
+        if (low.size() >= 5 && low.rfind(L"kbps") == low.size() - 4 && isDigitsOnly(low.substr(0, low.size() - 4))) return true;
+        size_t xPos = low.find(L'x');
+        if (xPos != std::wstring::npos && isDigitsOnly(low.substr(0, xPos)) && isDigitsOnly(low.substr(xPos + 1))) return true;
+
+        return false;
+    };
+
+    auto IsBareHexToken = [](const std::wstring& s) -> bool {
+        if (s.length() < 32) return false;
+        for (wchar_t c : s) {
+            if (!iswxdigit(c) && c != L'-' && c != L'_') return false;
         }
+        return true;
+    };
+
+    for (int i = (int)segments.size() - 1; i >= (int)pathStartIdx; --i) {
+        std::wstring stem = StripSegmentDirectivesAndExt(segments[i]);
+        if (IsGenericStreamSegment(stem)) continue;
+
+        std::wstring safe = SanitizeFilename(stem);
+        if (safe.empty() || (safe == L"video1" && stem != L"video1")) continue;
+        if (IsGenericStreamSegment(safe)) continue;
+        if (IsBareHexToken(safe)) continue;
+
+        return safe;
     }
 
-    // Sanitize with basic characters
-    std::wstring safe = SanitizeFilename(candidate);
-    if (safe.empty() || (safe == L"video1" && candidate != L"video1")) {
-        return L"";
-    }
-
-    // Avoid using a bare UUID/hex-hash as title if it looks like a session token (e.g. 32-char hex)
-    if (safe.length() >= 32) {
-        bool allHex = true;
-        for (wchar_t c : safe) {
-            if (!iswxdigit(c) && c != L'-' && c != L'_') { allHex = false; break; }
-        }
-        if (allHex) return L"";
-    }
-
-    return safe;
+    return L"";
 }
 
 std::wstring PrepareInitialAutoname(const std::wstring& raw) {
@@ -881,10 +984,10 @@ ResolvedComponent ResolveComponent(const std::wstring& appDir, const std::wstrin
         }
     }
 
-    // Fallback search using system SearchPathW (excluding local program folder)
-    if (!res.inSystemPath) {
+    // Fallback search strictly within system PATH directories (never leak arbitrary CWD when PATH is empty)
+    if (!res.inSystemPath && envLen > 0 && envLen < 32768) {
         wchar_t buf[MAX_PATH] = { 0 };
-        DWORD sLen = SearchPathW(NULL, exeName.c_str(), NULL, MAX_PATH, buf, NULL);
+        DWORD sLen = SearchPathW(envPath, exeName.c_str(), NULL, MAX_PATH, buf, NULL);
         if (sLen > 0 && sLen < MAX_PATH) {
             std::wstring sp(buf);
             if (FileExists(sp) && !PathsEqual(sp, res.programPath)) {
@@ -1031,24 +1134,9 @@ PathValidationResult InspectPathForWindowsBugs(const std::wstring& path, bool is
         }
     }
 
-    // 2. Character Encoding / Non-ASCII Symbols
-    bool hasNonAscii = false;
-    for (wchar_t ch : path) {
-        if (static_cast<unsigned int>(ch) > 127) {
-            hasNonAscii = true;
-            break;
-        }
-    }
-    if (hasNonAscii) {
-        res.issues.push_back({
-            PathIssueSeverity::Warning,
-            L"Non-ASCII / Multi-byte Characters",
-            L"Path contains non-ASCII characters (e.g. Cyrillic, CJK, accents, or special language symbols). External tools (ffmpeg, deno, Python runtimes) or systems without global UTF-8 enabled may fail to read, write, or launch processes in this directory.",
-            L"If you encounter download or merge errors, move AVD and your Downloads folder to a path using only standard English ASCII characters (e.g. C:\\AVD), or enable 'Beta: Use Unicode UTF-8 for worldwide language support' in Windows Region settings."
-        });
-    }
-
-    // 3. Illegal Windows Characters (< > " | ? * and control chars < 32 and invalid colons)
+    // 2. Illegal Windows Characters (< > " | ? * and control chars < 32 and invalid colons)
+    // Note: Ordinary NTFS-valid characters (spaces, _, ., ', -, (), [], &, !, %, ^, leading spaces, and Unicode)
+    // are allowed safely because AVD launches processes directly via CreateProcessW with CREATE_UNICODE_ENVIRONMENT.
     std::wstring illegalFound;
     bool hasIllegal = false;
     for (size_t i = 0; i < path.length(); ++i) {
@@ -1084,36 +1172,7 @@ PathValidationResult InspectPathForWindowsBugs(const std::wstring& path, bool is
         });
     }
 
-    // 4. Shell Escape Hazard Characters (%)
-    if (path.find(L'%') != std::wstring::npos) {
-        res.issues.push_back({
-            PathIssueSeverity::Warning,
-            L"Shell / Template Hazard ('%')",
-            L"Path contains the '%' character. yt-dlp uses '%' for output template syntax, and Windows cmd uses it for variable expansion. Having '%' in folder paths can corrupt filenames or cause downloads to fail.",
-            L"Rename the folder to remove '%' (for example, replace '%20' with standard text or spaces)."
-        });
-    }
-
-    // 5. Shell Special Characters (^, &, !)
-    std::wstring shellChars;
-    for (wchar_t ch : path) {
-        if (ch == L'^' || ch == L'&' || ch == L'!') {
-            if (shellChars.find(ch) == std::wstring::npos) {
-                shellChars += ch;
-                shellChars += L' ';
-            }
-        }
-    }
-    if (!shellChars.empty()) {
-        res.issues.push_back({
-            PathIssueSeverity::Warning,
-            L"Shell Special Characters",
-            L"Path contains shell special characters (" + shellChars + L"). These can cause command-line argument parsing errors when invoking child processes.",
-            L"Rename the folder to avoid shell special characters (^, &, !)."
-        });
-    }
-
-    // 6. Path Segments Analysis (Trailing space, trailing dot, leading space, reserved DOS device names)
+    // 3. Path Segments Analysis (Trailing space, trailing dot, reserved DOS device names)
     std::wstring pToSplit = path;
     if (pToSplit.rfind(L"\\\\?\\", 0) == 0) {
         pToSplit = pToSplit.substr(4);
@@ -1158,16 +1217,6 @@ PathValidationResult InspectPathForWindowsBugs(const std::wstring& path, bool is
                 L"Trailing Period",
                 L"Path segment '" + seg + L"' ends with a trailing period. The Windows API automatically strips trailing periods, causing file access errors and crashes in child processes.",
                 L"Rename the folder or file in Windows Explorer or Command Prompt to remove the trailing period."
-            });
-        }
-
-        // Leading space
-        if (seg.front() == L' ') {
-            res.issues.push_back({
-                PathIssueSeverity::Warning,
-                L"Leading Space",
-                L"Path segment '" + seg + L"' begins with a space. This can cause argument parsing errors with command-line tools.",
-                L"Rename the folder or file to remove the leading space."
             });
         }
 

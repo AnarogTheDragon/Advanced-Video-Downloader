@@ -1,16 +1,12 @@
 #include "dialogs.h"
 #include "utils.h"
+#include "../res/resource.h"
 #include <commctrl.h>
 #include <shellapi.h>
 
 namespace Dialogs {
 
 HWND g_hActiveDepDlg = NULL;
-
-// Control IDs for Status Dialog
-#define IDC_BTN_DEP_YTDLP   1040
-#define IDC_BTN_DEP_DENO    1041
-#define IDC_BTN_DEP_FFMPEG  1042
 
 // ============================================================================
 // 1. RENAME DIALOG
@@ -139,7 +135,10 @@ bool ShowRenameDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueMan
     if (item->status == ItemStatus::Completed && !item->fullPath.empty()) {
         ext = Utils::GetFileExtension(item->fullPath);
     } else {
-        ext = Utils::GetFileExtension(currentName);
+        std::wstring candExt = Utils::GetFileExtension(currentName);
+        if (Utils::IsKnownMediaExtension(candExt)) {
+            ext = candExt;
+        }
     }
 
     // Strip trailing extensions from currentName so user edits clean base name
@@ -416,12 +415,13 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     SendMessageW(hBtnClose, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
     // Build Diagnostic Report for easy bug reporting
+    auto avd = depChecker.GetAvd();
     auto ytdlp = depChecker.GetYtDlp();
     auto deno = depChecker.GetDeno();
     auto ffmpeg = depChecker.GetFFmpeg();
 
     std::wstring debugReport = L"### AVD Diagnostic & Bug Report\n\n";
-    debugReport += L"- **AVD Version**: 1.0 (Windows Native x64)\n";
+    debugReport += L"- **AVD Version**: " AVD_VERSION_WSTR L" (Windows Native x64)\n";
     debugReport += L"- **Target URL**: `" + item->url + L"`\n";
     debugReport += L"- **Title**: " + item->displayTitle + L"\n";
     debugReport += L"- **Status**: " + item->statusText + L" (" + item->speedEtaStr + L")\n";
@@ -430,6 +430,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     debugReport += L"- **yt-dlp**: " + (ytdlp.localVersion.empty() ? L"MISSING" : (ytdlp.localVersion + L" (" + ytdlp.localPath + L")")) + L"\n";
     debugReport += L"- **Deno**: " + (deno.localVersion.empty() ? L"MISSING" : (deno.localVersion + L" (" + deno.localPath + L")")) + L"\n";
     debugReport += L"- **FFmpeg**: " + (ffmpeg.localVersion.empty() ? L"MISSING" : (ffmpeg.localVersion + L" (" + ffmpeg.localPath + L")")) + L"\n";
+    if (!avd.lastCheckError.empty()) debugReport += L"- **AVD Check Status**: ⚠ " + avd.lastCheckError + L"\n";
     if (!ytdlp.lastCheckError.empty()) debugReport += L"- **yt-dlp Check Status**: ⚠ " + ytdlp.lastCheckError + L"\n";
     if (!deno.lastCheckError.empty()) debugReport += L"- **Deno Check Status**: ⚠ " + deno.lastCheckError + L"\n";
     if (!ffmpeg.lastCheckError.empty()) debugReport += L"- **FFmpeg Check Status**: ⚠ " + ffmpeg.lastCheckError + L"\n";
@@ -461,6 +462,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     debugReport += L"\n```\n";
 
     debugReport += L"\n#### Component Troubleshooting Logs:\n";
+    debugReport += L"- **AVD App Log**:\n```text\n" + (avd.logOutput.empty() ? L"(No log recorded)" : avd.logOutput) + L"```\n";
     debugReport += L"- **yt-dlp Log**:\n```text\n" + (ytdlp.logOutput.empty() ? L"(No log recorded)" : ytdlp.logOutput) + L"```\n";
     debugReport += L"- **Deno Log**:\n```text\n" + (deno.logOutput.empty() ? L"(No log recorded)" : deno.logOutput) + L"```\n";
     debugReport += L"- **FFmpeg Log**:\n```text\n" + (ffmpeg.logOutput.empty() ? L"(No log recorded)" : ffmpeg.logOutput) + L"```\n";
@@ -520,7 +522,8 @@ struct DepDlgData {
 void DepDlgData::RefreshDisplay() {
     if (!pDepChecker) return;
     DepItem item;
-    if (ctlId == IDC_BTN_DEP_YTDLP) item = pDepChecker->GetYtDlp();
+    if (ctlId == IDC_BTN_DEP_AVD) item = pDepChecker->GetAvd();
+    else if (ctlId == IDC_BTN_DEP_YTDLP) item = pDepChecker->GetYtDlp();
     else if (ctlId == IDC_BTN_DEP_DENO) item = pDepChecker->GetDeno();
     else item = pDepChecker->GetFFmpeg();
 
@@ -595,6 +598,14 @@ void DepDlgData::RefreshDisplay() {
                 EnableWindow(hBtnAction1, FALSE);
                 SetWindowTextW(hBtnAction1, L"Check Updates First");
             }
+        } else if (ctlId == IDC_BTN_DEP_AVD) {
+            if (item.state == DepState::Outdated) {
+                EnableWindow(hBtnAction1, TRUE);
+                SetWindowTextW(hBtnAction1, L"Download Latest (GitHub)...");
+            } else {
+                EnableWindow(hBtnAction1, FALSE);
+                SetWindowTextW(hBtnAction1, L"Up to date");
+            }
         } else if (ctlId == IDC_BTN_DEP_FFMPEG) {
             if (item.state == DepState::Outdated) {
                 EnableWindow(hBtnAction1, TRUE);
@@ -645,7 +656,15 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                     }
                     return 0;
                 } else if (id == 201) { // Action 1 (Update / Download)
-                    // File-lock defense: check for active downloads before updating!
+                    if (pData->ctlId == IDC_BTN_DEP_AVD) {
+                        ShellExecuteW(hWnd, L"open", L"https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/latest", NULL, NULL, SW_SHOWNORMAL);
+                        return 0;
+                    } else if (pData->ctlId == IDC_BTN_DEP_FFMPEG) {
+                        ShellExecuteW(hWnd, L"open", L"https://github.com/GyanD/codexffmpeg/releases/latest", NULL, NULL, SW_SHOWNORMAL);
+                        return 0;
+                    }
+
+                    // File-lock defense: check for active downloads before in-place self-updating yt-dlp / Deno!
                     int active = pData->pQueueMgr ? pData->pQueueMgr->GetActiveCount() : 0;
                     if (active > 0) {
                         std::wstring msg = L"Active downloads are currently running (" + std::to_wstring(active) + L" active).\n\n"
@@ -680,12 +699,12 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                             pData->pDepChecker->RunDenoUpgradeAsync(hWnd, WM_AVD_ASYNC_UPDATE_DONE);
                         }
                         return 0;
-                    } else if (pData->ctlId == IDC_BTN_DEP_FFMPEG) {
-                        ShellExecuteW(hWnd, L"open", L"https://github.com/GyanD/codexffmpeg/releases/latest", NULL, NULL, SW_SHOWNORMAL);
-                        return 0;
                     }
                 } else if (id == 202) { // Action 2 (Release pages)
-                    if (pData->ctlId == IDC_BTN_DEP_YTDLP) {
+                    if (pData->ctlId == IDC_BTN_DEP_AVD) {
+                        ShellExecuteW(hWnd, L"open", L"https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases", NULL, NULL, SW_SHOWNORMAL);
+                        return 0;
+                    } else if (pData->ctlId == IDC_BTN_DEP_YTDLP) {
                         ShellExecuteW(hWnd, L"open", L"https://github.com/yt-dlp/yt-dlp/releases", NULL, NULL, SW_SHOWNORMAL);
                         return 0;
                     } else if (pData->ctlId == IDC_BTN_DEP_DENO) {
@@ -755,7 +774,14 @@ void ShowComponentStatusDialog(HWND hParentWnd, HINSTANCE hInstance, int ctlId, 
     std::wstring act1Text;
     std::wstring act2Text;
 
-    if (ctlId == IDC_BTN_DEP_YTDLP) {
+    if (ctlId == IDC_BTN_DEP_AVD) {
+        item = depChecker.GetAvd();
+        dlgTitle = L"AVD - Application Version & Update Status";
+        compHeader = L"AVD - Advanced Video Downloader (AVD.exe v" AVD_VERSION_WSTR L")";
+        roleDesc = L"AVD is a lightweight, portable native Windows GUI frontend built with C++17 and Win32/GDI APIs. Configuration and download history persist strictly to local config.ini and history.ini files next to AVD.exe.\r\n\r\nUse 'Check for Updates' to query GitHub releases for new AVD application builds.";
+        act1Text = (item.state == DepState::Outdated) ? L"Download Latest (GitHub)..." : L"Up to date";
+        act2Text = L"GitHub Releases...";
+    } else if (ctlId == IDC_BTN_DEP_YTDLP) {
         item = depChecker.GetYtDlp();
         dlgTitle = L"AVD - yt-dlp Core Engine Status";
         compHeader = L"yt-dlp Core Downloader Engine (yt-dlp.exe)";

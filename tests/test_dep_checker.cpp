@@ -1,11 +1,13 @@
 #define UNICODE
 #define _UNICODE
 
+#undef NDEBUG
 #include <windows.h>
 #include <iostream>
 #include <cassert>
 #include "dep_checker.h"
 #include "utils.h"
+#include "../res/resource.h"
 
 int main() {
     std::wcout << L"Starting AVD Dependency Checker Tests..." << std::endl;
@@ -16,11 +18,13 @@ int main() {
     checker.Init(NULL, 0, appDir);
 
     // Synchronously check local dependencies
+    auto avd = checker.GetAvd();
     auto ytdlp = checker.GetYtDlp();
     auto deno = checker.GetDeno();
     auto ffmpeg = checker.GetFFmpeg();
 
     std::wcout << L"[INFO] Initial states:" << std::endl;
+    std::wcout << L"  AVD: " << avd.badgeText << std::endl;
     std::wcout << L"  yt-dlp: " << ytdlp.badgeText << std::endl;
     std::wcout << L"  Deno: " << deno.badgeText << std::endl;
     std::wcout << L"  FFmpeg: " << ffmpeg.badgeText << std::endl;
@@ -29,10 +33,14 @@ int main() {
     checker.StartCheckAsync(false);
     Sleep(200);
 
+    avd = checker.GetAvd();
     ytdlp = checker.GetYtDlp();
     deno = checker.GetDeno();
     ffmpeg = checker.GetFFmpeg();
 
+    assert(avd.localVersion == AVD_VERSION_WSTR);
+    assert(avd.badgeText == (L"AVD: v" AVD_VERSION_WSTR));
+    assert(avd.latestVersion.empty()); // No online check was performed!
     assert(!ytdlp.localVersion.empty());
     assert(ytdlp.latestVersion.empty()); // No online check was performed!
     assert(!deno.localVersion.empty());
@@ -44,16 +52,19 @@ int main() {
     checker.StartCheckAsync(true);
     Sleep(2500);
 
+    avd = checker.GetAvd();
     ytdlp = checker.GetYtDlp();
     deno = checker.GetDeno();
     ffmpeg = checker.GetFFmpeg();
 
     std::wcout << L"[INFO] Post-online-check states:" << std::endl;
+    std::wcout << L"  AVD:    state=" << (int)avd.state << L" badge=" << avd.badgeText << L" latest=" << avd.latestVersion << std::endl;
     std::wcout << L"  yt-dlp: state=" << (int)ytdlp.state << L" badge=" << ytdlp.badgeText << L" latest=" << ytdlp.latestVersion << std::endl;
     std::wcout << L"  Deno:   state=" << (int)deno.state << L" badge=" << deno.badgeText << L" latest=" << deno.latestVersion << std::endl;
     std::wcout << L"  FFmpeg: state=" << (int)ffmpeg.state << L" badge=" << ffmpeg.badgeText << L" latest=" << ffmpeg.latestVersion << std::endl;
 
     // In this workspace, yt-dlp.exe and deno.exe exist in E:\AVD, and ffmpeg.exe exists in system PATH
+    assert(avd.state != DepState::Missing);
     assert(!ytdlp.localVersion.empty());
     assert(ytdlp.state != DepState::Missing);
     assert(!deno.localVersion.empty());
@@ -170,14 +181,19 @@ int main() {
     assert(!ffmpeg.logOutput.empty());
     std::wcout << L"[PASS] Priority 9: Per-component troubleshooting logs populated with timestamps and milestones." << std::endl;
 
-    // Test 10: Targeted single-component asynchronous check
+    // Test 10: Targeted single-component & AVD asynchronous check
     DWORD singleStart = GetTickCount();
-    checker.StartCheckSingleAsync(1040, NULL); // IDC_BTN_DEP_YTDLP
-    Sleep(1200);
+    checker.StartCheckSingleAsync(IDC_BTN_DEP_YTDLP, NULL);
+    checker.StartCheckSingleAsync(IDC_BTN_DEP_AVD, NULL);
+    Sleep(1500);
     DWORD singleElapsed = GetTickCount() - singleStart;
     auto ytdlpSingle = checker.GetYtDlp();
+    auto avdSingle = checker.GetAvd();
     assert(!ytdlpSingle.logOutput.empty());
-    std::wcout << L"[PASS] Priority 10: Targeted single-component check executed cleanly in " << singleElapsed << L"ms." << std::endl;
+    assert(!avdSingle.logOutput.empty());
+    assert(avdSingle.logOutput.find(L"Current application binary:") != std::wstring::npos);
+    assert(avdSingle.logOutput.find(L"Starting online release check for AVD...") != std::wstring::npos);
+    std::wcout << L"[PASS] Priority 10: Targeted single-component and AVD checks executed cleanly in " << singleElapsed << L"ms." << std::endl;
 
     // Test 11: Memory leak and log overfill defense under heavy clicking/long usage
     DepItem stressItem;

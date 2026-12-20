@@ -17,8 +17,8 @@ END
 
 // Version Information
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     AVD_VERSION_CSV
+PRODUCTVERSION  AVD_VERSION_CSV
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -32,12 +32,12 @@ BEGIN
             VALUE "Comments",         "Lightweight, Portable Video & Audio Downloader"
             VALUE "CompanyName",      "AVD"
             VALUE "FileDescription",  "AVD - Advanced Video Downloader"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      AVD_VERSION_FULL
             VALUE "InternalName",     "AVD"
-            VALUE "LegalCopyright",   "Open Source"
+            VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "AVD.exe"
             VALUE "ProductName",      "AVD"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   AVD_VERSION_FULL
         END
     END
     BLOCK "VarFileInfo"

@@ -28,7 +28,9 @@ struct QueueItem {
     std::wstring customFilename;  // If set, base filename for autoname or custom
     std::wstring displayTitle;   // Resolved title or custom name
     std::wstring finalFilename;  // Actual file on disk with extension
-    std::wstring fullPath;       // Absolute path
+    std::wstring fullPath;       // Absolute path in final saveDirectory
+    std::wstring stagedPath;     // Intermediate staged path inside temp\job_<id> while downloading
+    std::wstring referer;        // Optional HTTP referer passed by external integration
     std::wstring formatStr;      // "Auto", "MP4", "MP3", "Audio"
     int formatCode = 0;          // 0 = Auto, 1 = MP4, 2 = MP3, 3 = Audio
     std::wstring saveDirectory;
@@ -56,12 +58,15 @@ public:
     int GetMaxConcurrent() const { return m_maxConcurrent; }
 
     // Queue manipulation
-    int AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir);
+    int AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer = L"");
     void CancelItem(int itemId);
     bool RetryItem(int itemId);
     bool DeleteItem(int itemId, bool deleteFileFromDisk);
     bool RenameItem(int itemId, const std::wstring& newName, std::wstring* outErrorReason = nullptr);
     void ClearCompleted();
+
+    // Moves a staged file to saveDir without ever overwriting existing files (renaming with " (1)", " (2)", ... on conflict)
+    bool MoveFileWithoutOverwrite(const std::wstring& sourcePath, const std::wstring& saveDir, const std::wstring& preferredFilename, int itemId, std::wstring& outFinalPath, std::wstring& outFinalName, DWORD* outSysError = nullptr);
 
     // Query
     std::shared_ptr<QueueItem> GetItemById(int itemId);
@@ -85,6 +90,8 @@ private:
     void WorkerThread(std::shared_ptr<QueueItem> item);
     void ParseWorkerLine(const std::wstring& line, std::shared_ptr<QueueItem> item);
     void CleanOrphanedTempFiles();
+    void CleanJobTempDir(const std::wstring& jobDir);
+    bool IsPathOwnedOrReservedLocked(const std::wstring& candidatePath, int excludeItemId) const;
 
     HWND m_notifyHwnd = NULL;
     std::wstring m_appDir;
@@ -94,4 +101,5 @@ private:
 
     mutable std::mutex m_mutex;
     std::vector<std::shared_ptr<QueueItem>> m_items;
+    std::vector<std::wstring> m_reservedDestPaths;
 };
