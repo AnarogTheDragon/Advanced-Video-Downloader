@@ -35,7 +35,7 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 - **Process Tree Quarantine**: Cancelling an item terminates `yt-dlp.exe` along with spawned `deno.exe` / `ffmpeg.exe` child processes cleanly via `taskkill /F /T /PID`.
 
 ### Browser Extension & External IPC Integration
-- **`avd://` Protocol & Loopback HTTP Bridge (`127.0.0.1:45890`)**: Registers per-user `HKCU\Software\Classes\avd` (`--unregister-protocol` to remove) and hosts a local loopback HTTP endpoint (`/ping`, `/queue`) with extension support (`url`, `title`, `format`, `referer`) so browser extensions and external tools can send links directly to AVD.
+- **`avd://` Protocol & Loopback HTTP Bridge (`127.0.0.1:45890`)**: Registers per-user `HKCU\Software\Classes\avd` (`--unregister-protocol` to remove) and hosts a local loopback HTTP endpoint (`/ping`, `/download`, `OPTIONS` preflight) trusting Chrome (`chrome-extension://`) and Firefox (`moz-extension://`) extension origins with support for `url`, `title`, `format`, and `referer`.
 
 ### Component Status, Asynchronous Updates & Diagnostics
 - **Status Pills (`AVD`, `yt-dlp`, `Deno`, `FFmpeg`)**: Two-row bottom status bar with dedicated version pill for AVD itself plus live color-coded indicators (**Green** up to date, **Yellow** update available, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and troubleshooting logs.

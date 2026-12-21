@@ -2,11 +2,11 @@
 
 #define AVD_VERSION_MAJOR   1
 #define AVD_VERSION_MINOR   0
-#define AVD_VERSION_PATCH   1
+#define AVD_VERSION_PATCH   2
 #define AVD_VERSION_BUILD   0
-#define AVD_VERSION_CSV     1,0,1,0
-#define AVD_VERSION_FULL    "1.0.1.0"
-#define AVD_VERSION_SHORT   "1.0.1"
+#define AVD_VERSION_CSV     1,0,2,0
+#define AVD_VERSION_FULL    "1.0.2.0"
+#define AVD_VERSION_SHORT   "1.0.2"
 #define AVD_WIDE_IMPL(x)    L##x
 #define AVD_WIDE(x)         AVD_WIDE_IMPL(x)
 #define AVD_VERSION_WSTR    AVD_WIDE(AVD_VERSION_SHORT)

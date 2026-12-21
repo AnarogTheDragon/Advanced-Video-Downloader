@@ -351,36 +351,51 @@ bool ExtractRequestFromJsonObject(const JsonVal& obj, int defaultFormat, const s
     return true;
 }
 
-bool IsOriginAllowed(const std::string& originHeader) {
-    if (originHeader.empty()) return true; // Desktop scripts, curl, Python, service workers without Origin
-
-    std::string low = originHeader;
-    for (char& c : low) c = (char)tolower((unsigned char)c);
-
-    if (low.rfind("chrome-extension://", 0) == 0 ||
-        low.rfind("moz-extension://", 0) == 0 ||
-        low.rfind("extension://", 0) == 0 ||
-        low.rfind("http://127.0.0.1", 0) == 0 ||
-        low.rfind("https://127.0.0.1", 0) == 0 ||
-        low.rfind("http://localhost", 0) == 0 ||
-        low.rfind("https://localhost", 0) == 0) {
-        return true;
+bool IsChromeExtensionOrigin(const std::string& lowOrigin) {
+    // ^chrome-extension://[a-p]{32}$
+    static const char kPrefix[] = "chrome-extension://";
+    static const size_t kPrefixLen = sizeof(kPrefix) - 1; // 19
+    if (lowOrigin.size() != kPrefixLen + 32) return false;
+    if (lowOrigin.compare(0, kPrefixLen, kPrefix) != 0) return false;
+    for (size_t i = kPrefixLen; i < lowOrigin.size(); ++i) {
+        char c = lowOrigin[i];
+        if (c < 'a' || c > 'p') return false;
     }
-    return false; // Block untrusted third-party web pages from silent CSRF triggering downloads
+    return true;
 }
 
-void SendHttpResponse(SOCKET sock, int statusCode, const char* statusText, const std::string& origin, const std::string& bodyJson, bool isOptions = false) {
+bool IsFirefoxExtensionOrigin(const std::string& lowOrigin) {
+    // ^moz-extension://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+    static const char kPrefix[] = "moz-extension://";
+    static const size_t kPrefixLen = sizeof(kPrefix) - 1; // 16
+    if (lowOrigin.size() != kPrefixLen + 36) return false;
+    if (lowOrigin.compare(0, kPrefixLen, kPrefix) != 0) return false;
+    for (size_t i = 0; i < 36; ++i) {
+        char c = lowOrigin[kPrefixLen + i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else {
+            bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isHex) return false;
+        }
+    }
+    return true;
+}
+
+void SendHttpResponse(SOCKET sock, int statusCode, const char* statusText, const std::string& origin, const std::string& bodyJson, bool isOptions = false, bool includeCors = true) {
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << statusCode << " " << statusText << "\r\n";
-    if (origin.empty()) {
-        hdr << "Access-Control-Allow-Origin: *\r\n";
-    } else {
-        hdr << "Access-Control-Allow-Origin: " << origin << "\r\n";
-        hdr << "Vary: Origin\r\n";
+    if (includeCors) {
+        if (origin.empty()) {
+            hdr << "Access-Control-Allow-Origin: *\r\n";
+        } else {
+            hdr << "Access-Control-Allow-Origin: " << origin << "\r\n";
+            hdr << "Vary: Origin\r\n";
+        }
+        hdr << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        hdr << "Access-Control-Allow-Headers: Content-Type\r\n";
+        hdr << "Access-Control-Allow-Private-Network: true\r\n";
     }
-    hdr << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-    hdr << "Access-Control-Allow-Headers: Content-Type\r\n";
-    hdr << "Access-Control-Allow-Private-Network: true\r\n";
     hdr << "Cache-Control: no-store\r\n";
     hdr << "Connection: close\r\n";
     if (isOptions) {
@@ -694,6 +709,18 @@ bool UnregisterAvdProtocolInHKCU() {
     return (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
 }
 
+bool IsAllowedHttpOrigin(const std::string& originHeader) {
+    if (originHeader.empty()) return false;
+
+    std::string low = originHeader;
+    for (char& c : low) c = (char)tolower((unsigned char)c);
+
+    if (IsChromeExtensionOrigin(low) || IsFirefoxExtensionOrigin(low)) {
+        return true;
+    }
+    return false; // Block all untrusted web/null/local origins from triggering downloads
+}
+
 } // namespace ExternalIPC
 
 ExternalHttpServer::ExternalHttpServer() {
@@ -875,6 +902,8 @@ void ExternalHttpServer::HandleClient(uintptr_t clientSocket) {
 
     // Extract Origin and Content-Type headers
     std::string origin;
+    bool hasDuplicateOrigin = false;
+    bool seenOrigin = false;
     std::string contentType;
     {
         std::istringstream hs(headersPart);
@@ -888,14 +917,20 @@ void ExternalHttpServer::HandleClient(uintptr_t clientSocket) {
             std::string v = line.substr(colon + 1);
             for (char& c : k) c = (char)tolower((unsigned char)c);
             size_t firstNonWs = v.find_first_not_of(" \t");
-            v = (firstNonWs == std::string::npos) ? "" : v.substr(firstNonWs);
-            if (k == "origin") origin = v;
-            else if (k == "content-type") contentType = v;
+            size_t lastNonWs = v.find_last_not_of(" \t");
+            v = (firstNonWs == std::string::npos) ? "" : v.substr(firstNonWs, lastNonWs - firstNonWs + 1);
+            if (k == "origin") {
+                if (seenOrigin) hasDuplicateOrigin = true;
+                seenOrigin = true;
+                origin = v;
+            } else if (k == "content-type") {
+                contentType = v;
+            }
         }
     }
 
-    if (!IsOriginAllowed(origin)) {
-        SendHttpResponse(sock, 403, "Forbidden", "", "{\"ok\":false,\"error\":\"Untrusted origin\"}");
+    if (hasDuplicateOrigin || (seenOrigin && !ExternalIPC::IsAllowedHttpOrigin(origin))) {
+        SendHttpResponse(sock, 403, "Forbidden", "", "{\"ok\":false,\"error\":\"Untrusted origin\"}", false, false);
         closesocket(sock);
         return;
     }

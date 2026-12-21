@@ -65,6 +65,10 @@ namespace ExternalIPC {
     bool RegisterAvdProtocolInHKCU(const std::wstring& exePath);
     bool UnregisterAvdProtocolInHKCU();
 
+    // Validates HTTP Origin header for 127.0.0.1 loopback IPC:
+    // matches Chrome (^chrome-extension://[a-p]{32}$) or Firefox (^moz-extension://UUID$) case-insensitively.
+    bool IsAllowedHttpOrigin(const std::string& originHeader);
+
 } // namespace ExternalIPC
 
 class ExternalHttpServer {

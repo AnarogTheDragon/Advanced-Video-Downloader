@@ -722,6 +722,25 @@ int main() {
         assert(parsedJson[0].url == L"https://youtube.com/watch?v=dQw4w9WgXcQ");
         assert(parsedJson[0].title == L"Demo");
 
+        // C2. Origin allowlist validation (Chrome 32-char [a-p], Firefox random UUIDs, reject web/null/malformed)
+        assert(!ExternalIPC::IsAllowedHttpOrigin(""));
+        assert(ExternalIPC::IsAllowedHttpOrigin("chrome-extension://abcdefghijklmnopabcdefghijklmnop"));
+        assert(ExternalIPC::IsAllowedHttpOrigin("CHROME-EXTENSION://PONMLKJIHGFEDCBAabcdefghijklmnop"));
+        assert(ExternalIPC::IsAllowedHttpOrigin("moz-extension://12345678-9abc-4def-8123-456789abcdef"));
+        assert(ExternalIPC::IsAllowedHttpOrigin("MOZ-EXTENSION://A1B2C3D4-E5F6-4789-ABCD-0123456789EF"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("chrome-extension://abcdefghijklmnop")); // too short (16)
+        assert(!ExternalIPC::IsAllowedHttpOrigin("chrome-extension://abcdefghijklmnopabcdefghijklmnoq")); // invalid 'q'
+        assert(!ExternalIPC::IsAllowedHttpOrigin("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")); // trailing slash
+        assert(!ExternalIPC::IsAllowedHttpOrigin("moz-extension://12345678-9abc-4def-8123-456789abcdeg")); // non-hex 'g'
+        assert(!ExternalIPC::IsAllowedHttpOrigin("moz-extension://not-a-valid-uuid"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("moz-extension://12345678-9abc-4def-8123-456789abcdef/"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("http://example.com"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("https://evil.example"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("http://127.0.0.1:8080"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("http://localhost:3000"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("null"));
+        assert(!ExternalIPC::IsAllowedHttpOrigin("extension://abcdefghijklmnopabcdefghijklmnop"));
+
         // D. Live loopback HTTP server round-trip & security origin check
         QueueManager qm;
         qm.Init(NULL, appDir);
@@ -800,16 +819,60 @@ int main() {
             assert(pingResp.find("200 OK") != std::string::npos);
             assert(pingResp.find("\"app\":\"AVD\"") != std::string::npos);
 
-            // 2) External untrusted web Origin must receive 403 Forbidden
-            std::string evilResp = sendRawHttp("POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"url\":\"https://example.com/x\"}");
-            assert(evilResp.find("403 Forbidden") != std::string::npos);
+            // 2) External untrusted web / null / malformed Origins must receive 403 "Untrusted origin" without wildcard CORS
+            for (const std::string& badOrig : { std::string("https://evil.example"),
+                                                std::string("http://evil.example"),
+                                                std::string("http://127.0.0.1:8080"),
+                                                std::string("null"),
+                                                std::string("chrome-extension://abcdefghijklmnop"),
+                                                std::string("moz-extension://not-a-uuid") }) {
+                std::string evilResp = sendRawHttp("POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + badOrig + "\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"url\":\"https://example.com/x\"}");
+                assert(evilResp.find("403 Forbidden") != std::string::npos);
+                assert(evilResp.find("\"Untrusted origin\"") != std::string::npos);
+                assert(evilResp.find("Access-Control-Allow-Origin") == std::string::npos);
 
-            // 3) Chrome extension Origin /download succeeds and queues item
+                std::string evilOpt = sendRawHttp("OPTIONS /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + badOrig + "\r\n\r\n");
+                assert(evilOpt.find("403 Forbidden") != std::string::npos);
+                assert(evilOpt.find("\"Untrusted origin\"") != std::string::npos);
+            }
+
+            // 3) OPTIONS preflight for Chrome & Firefox extension origins on /ping and /download
+            std::string chromeOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+            std::string ffOriginA = "moz-extension://12345678-9abc-4def-8123-456789abcdef";
+            std::string ffOriginB = "MOZ-EXTENSION://F0E1D2C3-B4A5-6789-ABCD-EF0123456789";
+
+            std::string optChromePing = sendRawHttp("OPTIONS /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + chromeOrigin + "\r\nAccess-Control-Request-Method: GET\r\n\r\n");
+            assert(optChromePing.find("204 No Content") != std::string::npos);
+            assert(optChromePing.find("Access-Control-Allow-Origin: " + chromeOrigin + "\r\n") != std::string::npos);
+            assert(optChromePing.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+            assert(optChromePing.find("Access-Control-Allow-Headers: Content-Type\r\n") != std::string::npos);
+
+            std::string optFfDl = sendRawHttp("OPTIONS /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + ffOriginA + "\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\r\n");
+            assert(optFfDl.find("204 No Content") != std::string::npos);
+            assert(optFfDl.find("Access-Control-Allow-Origin: " + ffOriginA + "\r\n") != std::string::npos);
+            assert(optFfDl.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos);
+            assert(optFfDl.find("Access-Control-Allow-Headers: Content-Type\r\n") != std::string::npos);
+
+            // 4) GET /ping from Firefox extension origin succeeds and echoes Origin
+            std::string ffPing = sendRawHttp("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + ffOriginA + "\r\nConnection: close\r\n\r\n");
+            assert(ffPing.find("200 OK") != std::string::npos);
+            assert(ffPing.find("Access-Control-Allow-Origin: " + ffOriginA + "\r\n") != std::string::npos);
+
+            // 5) Chrome extension Origin POST /download succeeds, queues item, and echoes Origin
             std::string body = "{\"url\":\"https://video.bsky.app/watch/did/bafkreitest123/720p/video.m3u8\",\"title\":\"ExtClip\",\"format\":\"mp4\"}";
-            std::string extReq = "POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdefghijklmnop\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            std::string extReq = "POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + chromeOrigin + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
             std::string okResp = sendRawHttp(extReq);
             assert(okResp.find("200 OK") != std::string::npos);
             assert(okResp.find("\"queued\":1") != std::string::npos);
+            assert(okResp.find("Access-Control-Allow-Origin: " + chromeOrigin + "\r\n") != std::string::npos);
+
+            // 6) Firefox extension Origin (distinct random UUID, mixed case) POST /download succeeds and echoes Origin
+            std::string ffBody = "{\"url\":\"https://video.bsky.app/watch/did/bafkreiff456/720p/video.m3u8\",\"title\":\"FirefoxClip\",\"format\":\"mp4\"}";
+            std::string ffReq = "POST /download HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: " + ffOriginB + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(ffBody.size()) + "\r\n\r\n" + ffBody;
+            std::string ffResp = sendRawHttp(ffReq);
+            assert(ffResp.find("200 OK") != std::string::npos);
+            assert(ffResp.find("\"queued\":1") != std::string::npos);
+            assert(ffResp.find("Access-Control-Allow-Origin: " + ffOriginB + "\r\n") != std::string::npos);
 
             pumpStop = true;
             PostMessageW(hSink, WM_NULL, 0, 0);
@@ -827,7 +890,7 @@ int main() {
 
         int act = 0, q = 0, cmp = 0;
         qm.GetCounts(act, q, cmp);
-        assert(q == 1);
+        assert(q == 2);
 
         std::wcout << L"[PASS] ExternalIPC parsers & live loopback HTTP bridge (ping, origin guard, queue)\n";
     }
