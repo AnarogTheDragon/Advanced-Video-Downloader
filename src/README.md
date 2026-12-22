@@ -59,8 +59,6 @@ Provides the complete application logic, native Win32 user interface, multi-thre
 - `WinMain` / `MainWndProc`: Application entry point, window message pump, toolbar dispatch, and drag-and-drop processing [src/main.cpp:WinMain, src/main.cpp:MainWndProc]
 
 ## Invariants & Architectural Contracts
-Component invariants and cross-cutting rules are partitioned according to Single Source of Truth (SSoT):
-- Operational agent guardrails, GDI handle destruction rules, and path sanitization limits are formally specified in [AGENTS.md](../AGENTS.md).
 - Multi-threaded execution topology, Win32 message flow, subprocess isolation mechanics, and the `QueueItem` state machine are formally specified in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
 
 ## Side Effects

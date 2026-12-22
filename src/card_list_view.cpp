@@ -308,7 +308,7 @@ int CardListView::GetItemIndexAt(int y) {
 }
 
 CardButtonRects CardListView::ComputeButtonRects(const RECT& rcCard, const QueueItemSnapshot& item) const {
-    CardButtonRects r = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
+    CardButtonRects r = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
     int btnTop = rcCard.bottom - 28;
     int btnBottom = rcCard.bottom - 4;
     int curRight = rcCard.right - 10;
@@ -319,28 +319,30 @@ CardButtonRects CardListView::ComputeButtonRects(const RECT& rcCard, const Queue
     };
 
     if (item.status == ItemStatus::Completed) {
-        // Completed: Delete, Play, Folder, Rename, Info, Copy
-        AllocBtn(r.rcDelete, 58);      // 🗑 Delete
-        AllocBtn(r.rcPlay, 54);        // ▶ Play
-        AllocBtn(r.rcOpen, 60);        // 📁 Folder
-        AllocBtn(r.rcRename, 64);      // ✏ Rename
-        AllocBtn(r.rcInfo, 50);        // ℹ Info
-        AllocBtn(r.rcCopyUrl, 58);     // 📋 Copy
+        // Completed: Delete (disk+list), Remove (list only), Play, Folder, Rename, Info, Copy
+        AllocBtn(r.rcDelete, 62);      // Delete (file + list)
+        AllocBtn(r.rcRemove, 68);      // Remove (list only)
+        AllocBtn(r.rcPlay, 54);        // Play
+        AllocBtn(r.rcOpen, 60);        // Folder
+        AllocBtn(r.rcRename, 64);      // Rename
+        AllocBtn(r.rcInfo, 50);        // Info
+        AllocBtn(r.rcCopyUrl, 58);     // Copy
     } else if (item.status == ItemStatus::Downloading) {
-        // Downloading: Stop, Info, Copy
-        AllocBtn(r.rcCancelRetry, 58); // ⏹ Stop
-        AllocBtn(r.rcInfo, 50);        // ℹ Info
-        AllocBtn(r.rcCopyUrl, 58);     // 📋 Copy
+        // Downloading: Cancel, Info, Copy
+        AllocBtn(r.rcCancelRetry, 64); // Cancel
+        AllocBtn(r.rcInfo, 50);        // Info
+        AllocBtn(r.rcCopyUrl, 58);     // Copy
     } else if (item.status == ItemStatus::Queued) {
-        // Queued: Cancel, Copy
-        AllocBtn(r.rcCancelRetry, 64); // ⏹ Cancel
-        AllocBtn(r.rcCopyUrl, 58);     // 📋 Copy
+        // Queued: Remove, Cancel, Copy
+        AllocBtn(r.rcRemove, 68);      // Remove
+        AllocBtn(r.rcCancelRetry, 64); // Cancel
+        AllocBtn(r.rcCopyUrl, 58);     // Copy
     } else {
-        // Failed or Cancelled: Remove (from list), Retry, Info, Copy
-        AllocBtn(r.rcDelete, 64);      // 🗑 Remove
-        AllocBtn(r.rcCancelRetry, 60); // 🔄 Retry
-        AllocBtn(r.rcInfo, 50);        // ℹ Info
-        AllocBtn(r.rcCopyUrl, 58);     // 📋 Copy
+        // Failed or Canceled: Remove (list only), Retry, Info, Copy
+        AllocBtn(r.rcRemove, 68);      // Remove
+        AllocBtn(r.rcCancelRetry, 60); // Retry
+        AllocBtn(r.rcInfo, 50);        // Info
+        AllocBtn(r.rcCopyUrl, 58);     // Copy
     }
 
     return r;
@@ -368,6 +370,10 @@ CardButtonType CardListView::GetButtonAt(int itemIndex, int x, int y, RECT* outB
     if (CheckHit(rects.rcDelete)) {
         if (outBtnRect) *outBtnRect = rects.rcDelete;
         return CardButtonType::Delete;
+    }
+    if (CheckHit(rects.rcRemove)) {
+        if (outBtnRect) *outBtnRect = rects.rcRemove;
+        return CardButtonType::Remove;
     }
     if (CheckHit(rects.rcCancelRetry)) {
         if (outBtnRect) *outBtnRect = rects.rcCancelRetry;
@@ -457,9 +463,9 @@ void CardListView::UpdateButtonTooltip() {
                 if (m_hoverItemIdx < (int)items.size()) {
                     const auto& item = items[m_hoverItemIdx];
                     if (item.status == ItemStatus::Downloading) {
-                        tip = L"Stop Download\nTerminates the active download process.";
+                        tip = L"Cancel Download\nCancels the active download and marks it as Canceled so you can Retry it later.";
                     } else if (item.status == ItemStatus::Queued) {
-                        tip = L"Cancel Download\nRemoves this pending download from the queue.";
+                        tip = L"Cancel Download\nMarks this queued item as Canceled without removing it from the list.";
                     } else {
                         tip = L"Retry Download\nRestarts downloading this video link from scratch.";
                     }
@@ -468,19 +474,12 @@ void CardListView::UpdateButtonTooltip() {
             if (tip.empty()) tip = L"Cancel or Retry Download";
             break;
         }
+        case CardButtonType::Remove: {
+            tip = L"Remove from List\nClears this entry from the list while keeping any downloaded file safely on your device.";
+            break;
+        }
         case CardButtonType::Delete: {
-            if (m_pQueueMgr) {
-                auto items = m_pQueueMgr->GetAllItemSnapshots();
-                if (m_hoverItemIdx < (int)items.size()) {
-                    const auto& item = items[m_hoverItemIdx];
-                    if (item.status == ItemStatus::Completed) {
-                        tip = L"Delete File\nPermanently delete the downloaded file from disk, or remove from history.";
-                    } else {
-                        tip = L"Remove from List\nRemoves this entry from the list.";
-                    }
-                }
-            }
-            if (tip.empty()) tip = L"Delete / Remove";
+            tip = L"Delete File & Remove\nPermanently deletes the downloaded file from your device and removes it from the list.";
             break;
         }
         default:
@@ -578,6 +577,9 @@ void CardListView::OnLButtonUp(HWND hWnd, int x, int y) {
                 }
                 break;
             }
+            case CardButtonType::Remove:
+                SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_REMOVE, 0), (LPARAM)itemId);
+                break;
             case CardButtonType::Delete:
                 SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_DELETE, 0), (LPARAM)itemId);
                 break;
@@ -634,18 +636,20 @@ void CardListView::OnRButtonUp(HWND hWnd, int x, int y) {
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_RENAME, L"✏ Rename...");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_INFO, L"ℹ Info & Activity Log");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
-        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_DELETE, L"🗑 Delete File...");
+        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_REMOVE, L"✕ Remove from List");
+        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_DELETE, L"🗑 Delete File from Device...");
     } else if (itm.status == ItemStatus::Downloading) {
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_INFO, L"ℹ Info & Activity Log");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
-        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_CANCEL, L"⏹ Stop Download");
+        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_CANCEL, L"⏹ Cancel Download");
     } else if (itm.status == ItemStatus::Queued) {
-        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_CANCEL, L"⏹ Cancel");
-    } else { // Failed or Cancelled
+        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_CANCEL, L"⏹ Cancel Download");
+        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_REMOVE, L"✕ Remove from List");
+    } else { // Failed or Canceled
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_RETRY, L"🔄 Retry Download");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_INFO, L"ℹ Info & Activity Log");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
-        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_DELETE, L"🗑 Remove from List");
+        InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_REMOVE, L"✕ Remove from List");
     }
 
     int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
@@ -741,11 +745,12 @@ void CardListView::OnPaint(HWND hWnd) {
         DeleteObject(hCardPen);
 
         // 2. Media Type Icon / Circle
+        bool isAudioItem = (item.isAudioOnly || item.formatCode == 2 || item.formatCode == 3);
         int iconX = rcCard.left + 12;
         int iconY = rcCard.top + 10;
         COLORREF iconBg = RGB(238, 242, 255);
         COLORREF iconText = RGB(79, 70, 229);
-        if (item.formatCode == 2 || item.formatCode == 3) {
+        if (isAudioItem) {
             iconBg = RGB(254, 243, 199);
             iconText = RGB(217, 119, 6);
         }
@@ -762,7 +767,7 @@ void CardListView::OnPaint(HWND hWnd) {
         SelectObject(hdc, m_hFontBadge);
         SetTextColor(hdc, iconText);
         RECT rcIconText = { iconX, iconY, iconX + 22, iconY + 22 };
-        std::wstring iconStr = (item.formatCode == 2 || item.formatCode == 3) ? L"♪" : L"▶";
+        std::wstring iconStr = isAudioItem ? L"♪" : L"▶";
         DrawTextW(hdc, iconStr.c_str(), -1, &rcIconText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // 3. Format Badge Pill
@@ -835,28 +840,97 @@ void CardListView::OnPaint(HWND hWnd) {
         SetTextColor(hdc, stText);
         DrawTextW(hdc, statusLabel.c_str(), -1, &rcStatusBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        // 5. Video Title (clipped before status badge)
+        // 5. Video Title + Colored Media Metadata Bubble (Format, Resolution / Bitrate)
+        int titleLeft = iconX + 30;
+        int maxTopRight = rcStatusBadge.left - 10;
+        std::wstring title = item.displayTitle.empty() ? item.url : item.displayTitle;
+
+        int metaPillW = 0;
+        if (!item.mediaInfo.empty()) {
+            SelectObject(hdc, m_hFontBadge);
+            RECT rcMetaCalc = { 0, 0, 0, 0 };
+            DrawTextW(hdc, item.mediaInfo.c_str(), -1, &rcMetaCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            metaPillW = (int)(rcMetaCalc.right - rcMetaCalc.left) + 18;
+            if (metaPillW > 180) metaPillW = 180;
+        }
+
         SelectObject(hdc, m_hFontTitle);
         SetTextColor(hdc, RGB(15, 23, 42));
-        RECT rcTitle = { iconX + 30, rcCard.top + 10, rcStatusBadge.left - 10, rcCard.top + 28 };
-        std::wstring title = item.displayTitle.empty() ? item.url : item.displayTitle;
+
+        int availTitleW = maxTopRight - titleLeft;
+        bool drawMetaPill = (metaPillW > 0 && (availTitleW - metaPillW - 10) >= 80);
+        int titleDrawRight = maxTopRight;
+
+        if (drawMetaPill) {
+            RECT rcTitleCalc = { 0, 0, 0, 0 };
+            DrawTextW(hdc, title.c_str(), -1, &rcTitleCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            int fullTitleW = (int)(rcTitleCalc.right - rcTitleCalc.left);
+            int maxTitleW = availTitleW - metaPillW - 10;
+            int actualTitleW = (std::min)(fullTitleW, maxTitleW);
+            titleDrawRight = titleLeft + actualTitleW;
+        }
+
+        RECT rcTitle = { titleLeft, rcCard.top + 10, titleDrawRight, rcCard.top + 28 };
         DrawTextW(hdc, title.c_str(), -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        if (drawMetaPill) {
+            int pillLeft = titleDrawRight + 10;
+            RECT rcMetaBadge = { pillLeft, rcCard.top + 9, pillLeft + metaPillW, rcCard.top + 27 };
+            COLORREF mBg = isAudioItem ? RGB(254, 243, 199) : RGB(238, 242, 255);
+            COLORREF mBorder = isAudioItem ? RGB(252, 211, 77) : RGB(165, 180, 252);
+            COLORREF mText = isAudioItem ? RGB(146, 64, 14) : RGB(55, 48, 163);
+
+            HBRUSH hMetaBrush = CreateSolidBrush(mBg);
+            HPEN hMetaPen = CreatePen(PS_SOLID, 1, mBorder);
+            SelectObject(hdc, hMetaBrush);
+            SelectObject(hdc, hMetaPen);
+            RoundRect(hdc, rcMetaBadge.left, rcMetaBadge.top, rcMetaBadge.right, rcMetaBadge.bottom, 8, 8);
+            SelectObject(hdc, hOldBrush);
+            SelectObject(hdc, hOldPen);
+            DeleteObject(hMetaBrush);
+            DeleteObject(hMetaPen);
+
+            SelectObject(hdc, m_hFontBadge);
+            SetTextColor(hdc, mText);
+            DrawTextW(hdc, item.mediaInfo.c_str(), -1, &rcMetaBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
 
         // 6. Middle Section: Progress Bar or Status Summary
         if (item.status == ItemStatus::Downloading) {
+            float pct = item.progress;
+            if (pct < 0.0f) pct = 0.0f;
+            if (pct > 100.0f) pct = 100.0f;
+
+            wchar_t pctBuf[32];
+            swprintf_s(pctBuf, L"%.1f%%", pct);
+            std::wstring statsStr = pctBuf;
+            if (!item.speedEtaStr.empty() && item.speedEtaStr != L"-") {
+                statsStr += L"  •  " + item.speedEtaStr;
+            }
+            if (!item.sizeStr.empty() && item.sizeStr != L"-") {
+                statsStr += L"  •  " + item.sizeStr;
+            }
+
+            // Dynamically measure stats text so progress bar shrinks smoothly and stats never truncate with "..."
+            SelectObject(hdc, m_hFontSub);
+            RECT rcStatsCalc = { 0, 0, 0, 0 };
+            DrawTextW(hdc, statsStr.c_str(), -1, &rcStatsCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            int cardW = (int)(rcCard.right - rcCard.left);
+            int neededStatsW = (int)(rcStatsCalc.right - rcStatsCalc.left) + 8;
+            int maxStatsW = cardW - 180;
+            int statsW = (std::min)(neededStatsW, maxStatsW);
+            if (statsW < 120) statsW = 120;
+
             int pbLeft = rcCard.left + 14;
             int pbTop = rcCard.top + 36;
-            int pbWidth = (rcCard.right - rcCard.left) - 270;
-            if (pbWidth < 100) pbWidth = 100;
+            int pbWidth = cardW - 28 - 12 - statsW;
+            if (pbWidth < 120) pbWidth = 120;
             RECT rcTrack = { pbLeft, pbTop, pbLeft + pbWidth, pbTop + 8 };
 
             HBRUSH hTrackBrush = CreateSolidBrush(RGB(226, 232, 240));
             FillRect(hdc, &rcTrack, hTrackBrush);
             DeleteObject(hTrackBrush);
 
-            float pct = item.progress;
-            if (pct < 0.0f) pct = 0.0f;
-            if (pct > 100.0f) pct = 100.0f;
             int fillW = (int)(pbWidth * (pct / 100.0f));
             if (fillW > 0) {
                 RECT rcFill = { pbLeft, pbTop, pbLeft + fillW, pbTop + 8 };
@@ -865,12 +939,6 @@ void CardListView::OnPaint(HWND hWnd) {
                 DeleteObject(hFillBrush);
             }
 
-            // Stats text right of progress bar
-            wchar_t pctBuf[64];
-            swprintf_s(pctBuf, L"%.1f%%", pct);
-            std::wstring statsStr = std::wstring(pctBuf) + L"  •  " + item.speedEtaStr + L"  •  " + item.sizeStr;
-
-            SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(71, 85, 105));
             RECT rcStats = { rcTrack.right + 12, pbTop - 4, rcCard.right - 12, pbTop + 14 };
             DrawTextW(hdc, statsStr.c_str(), -1, &rcStats, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -901,8 +969,8 @@ void CardListView::OnPaint(HWND hWnd) {
             DrawTextW(hdc, qText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
             SelectObject(hdc, m_hFontSub);
-            SetTextColor(hdc, RGB(148, 163, 184));
-            std::wstring cText = L"⏹ Cancelled by user";
+            SetTextColor(hdc, RGB(180, 83, 9));
+            std::wstring cText = L"⏹ Download canceled  •  Click Retry to download again";
             RECT rcSub = { rcCard.left + 14, rcCard.top + 33, rcCard.right - 14, rcCard.top + 51 };
             DrawTextW(hdc, cText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
@@ -910,7 +978,7 @@ void CardListView::OnPaint(HWND hWnd) {
         // Compute Action buttons layout first so date/URL clips cleanly without overlap
         CardButtonRects rects = ComputeButtonRects(rcCard, item);
         int leftMostBtn = rcCard.right - 10;
-        for (const RECT* pR : { &rects.rcDelete, &rects.rcCancelRetry, &rects.rcInfo, &rects.rcCopyUrl, &rects.rcRename, &rects.rcOpen, &rects.rcPlay }) {
+        for (const RECT* pR : { &rects.rcDelete, &rects.rcRemove, &rects.rcCancelRetry, &rects.rcInfo, &rects.rcCopyUrl, &rects.rcRename, &rects.rcOpen, &rects.rcPlay }) {
             if (!IsRectEmpty(pR) && pR->left < leftMostBtn) {
                 leftMostBtn = pR->left;
             }
@@ -925,26 +993,26 @@ void CardListView::OnPaint(HWND hWnd) {
         DrawTextW(hdc, dateUrl.c_str(), -1, &rcDate, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // 8. Action Buttons on Bottom Right
-        auto DrawCardButton = [&](CardButtonType type, const RECT& rcBtn, const std::wstring& label, bool enabled) {
+        auto DrawCardButton = [&](CardButtonType type, const RECT& rcBtn, const std::wstring& label, bool enabled, bool destructive = false) {
             bool btnHover = (isHovered && m_hoverBtnType == type);
             bool btnPressed = (isHovered && m_pressedBtnType == type);
 
             COLORREF bg = RGB(248, 250, 252);
             COLORREF border = RGB(203, 213, 225);
-            COLORREF text = RGB(51, 65, 85);
+            COLORREF text = destructive ? RGB(185, 28, 28) : RGB(51, 65, 85);
 
             if (!enabled) {
                 bg = RGB(248, 250, 252);
                 border = RGB(226, 232, 240);
                 text = RGB(160, 174, 192);
             } else if (btnPressed) {
-                bg = RGB(203, 213, 225);
-                border = RGB(148, 163, 184);
-                text = RGB(15, 23, 42);
+                bg = destructive ? RGB(254, 202, 202) : RGB(203, 213, 225);
+                border = destructive ? RGB(239, 68, 68) : RGB(148, 163, 184);
+                text = destructive ? RGB(153, 27, 27) : RGB(15, 23, 42);
             } else if (btnHover) {
-                bg = RGB(226, 232, 240);
-                border = RGB(148, 163, 184);
-                text = RGB(15, 23, 42);
+                bg = destructive ? RGB(254, 226, 226) : RGB(226, 232, 240);
+                border = destructive ? RGB(248, 113, 113) : RGB(148, 163, 184);
+                text = destructive ? RGB(153, 27, 27) : RGB(15, 23, 42);
             }
 
             HBRUSH hB = CreateSolidBrush(bg);
@@ -965,18 +1033,20 @@ void CardListView::OnPaint(HWND hWnd) {
             DrawTextW(hdc, label.c_str(), -1, &rcText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         };
 
-        // Delete / Remove
+        // Delete (file from device + list)
         if (!IsRectEmpty(&rects.rcDelete)) {
-            std::wstring delLabel = (item.status == ItemStatus::Completed) ? L"🗑 Delete" : L"🗑 Remove";
-            DrawCardButton(CardButtonType::Delete, rects.rcDelete, delLabel, true);
+            DrawCardButton(CardButtonType::Delete, rects.rcDelete, L"🗑 Delete", true, true);
         }
 
-        // Cancel / Retry / Stop
+        // Remove (clear from list only, keeps file on disk)
+        if (!IsRectEmpty(&rects.rcRemove)) {
+            DrawCardButton(CardButtonType::Remove, rects.rcRemove, L"✕ Remove", true);
+        }
+
+        // Cancel / Retry
         if (!IsRectEmpty(&rects.rcCancelRetry)) {
             std::wstring crLabel = L"⏹ Cancel";
-            if (item.status == ItemStatus::Downloading) {
-                crLabel = L"⏹ Stop";
-            } else if (item.status == ItemStatus::Failed || item.status == ItemStatus::Cancelled) {
+            if (item.status == ItemStatus::Failed || item.status == ItemStatus::Cancelled) {
                 crLabel = L"🔄 Retry";
             }
             DrawCardButton(CardButtonType::CancelRetry, rects.rcCancelRetry, crLabel, true);

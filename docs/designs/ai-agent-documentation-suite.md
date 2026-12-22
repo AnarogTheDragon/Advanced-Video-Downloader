@@ -23,7 +23,7 @@ AI agents working on AVD encounter severe friction, token waste, and hallucinati
 1. **Rule-vs-Code Contradictions**: Legacy rules in archived documents (e.g., claiming the process environment `PATH` is temporarily modified, when code actually builds isolated child environment blocks) cause agents to reject valid bug-fixes or propose breaking refactors.
 2. **Completed Work Lingering in Roadmaps**: The previous development plan contained 3 phases of refactoring that are already 100% implemented in the codebase (retiring `downloader.cpp`, unifying card pill geometry, separating modal dialogs, adding debug info copy, hooking `yt-dlp -U`). An agent parsing this plan wastes reasoning tokens on obsolete tasks.
 3. **Multi-Master Invariant Drift & Token Tax**: When architectural rules are duplicated across `README.md`, `src/README.md`, `docs/ARCHITECTURE.md`, and `AGENTS.md`, agents must read multiple files to confirm constraints, multiplying token consumption. Furthermore, `AGENTS.md` is ingested into every agent turn by harnesses; an unconstrained document imposes an ongoing prompt token tax.
-4. **Volatile Anchoring & Over-Compression**: Citing volatile line numbers causes references to rot on code edits. Conversely, completely banning diagrams forces multi-threaded Win32 IPC descriptions into narrative prose that consumes 3x–5x more tokens than compact Mermaid sequence charts.
+4. **Volatile Anchoring & Over-Compression**: Citing volatile line numbers causes references to rot on code edits. Conversely, completely banning diagrams forces multi-threaded Win32 IPC descriptions into narrative prose that consumes 3x-5x more tokens than compact Mermaid sequence charts.
 
 --------------------------------------------------------------------------------
 
@@ -197,7 +197,7 @@ Every agent and developer must verify code modifications using verified commands
 
 ### Alternative C: Total Prohibition of All Visual Diagrams (Pure Narrative Prose)
 *   **Pros**: Eliminates diagram rendering and parsing concerns.
-*   **Cons**: Describing multi-threaded Win32 message dispatch, worker threads, and subprocess pipe IPC purely in prose requires 3x–5x more tokens and increases semantic ambiguity for LLMs.
+*   **Cons**: Describing multi-threaded Win32 message dispatch, worker threads, and subprocess pipe IPC purely in prose requires 3x-5x more tokens and increases semantic ambiguity for LLMs.
 *   **Reason for Rejection**: Rejected: compact text-based Mermaid sequence models express asynchronous message lifecycles at measurably higher token density than narrative prose.
 
 --------------------------------------------------------------------------------
@@ -287,7 +287,7 @@ Every agent and developer must verify code modifications using verified commands
 #### 5. `src/README.md` (Modify)
 *   **Type / Scope**: EGM Component Contract (`<= 120 lines` / `<= 1,500 tokens`)
 *   **Actionable Modifications**:
-    - Prune the 17-bullet `## Invariants` section (lines 61–78) in favor of deep links to `AGENTS.md` (for operational rules) and `docs/ARCHITECTURE.md` (for subsystem invariants).
+    - Prune the 17-bullet `## Invariants` section (lines 61-78) in favor of deep links to `docs/ARCHITECTURE.md` (for subsystem invariants).
     - Update test command at line 94 from stale `.\tests\test_runner.exe` to canonical `.\build\test_runner.exe`.
 
 --------------------------------------------------------------------------------

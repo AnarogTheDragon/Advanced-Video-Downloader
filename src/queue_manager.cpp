@@ -3,6 +3,328 @@
 #include <sstream>
 #include <iostream>
 #include <algorithm>
+#include <cwctype>
+
+namespace {
+
+bool IsAudioExtensionW(const std::wstring& extWithOrWithoutDot) {
+    if (extWithOrWithoutDot.empty()) return false;
+    std::wstring e = extWithOrWithoutDot;
+    if (e[0] == L'.') e = e.substr(1);
+    for (wchar_t& c : e) c = towlower(c);
+    return (e == L"mp3" || e == L"m4a" || e == L"aac" || e == L"opus" ||
+            e == L"ogg" || e == L"wav" || e == L"flac" || e == L"alac" || e == L"wma");
+}
+
+std::wstring UpperExtLabel(const std::wstring& rawExt) {
+    std::wstring e = Utils::Trim(rawExt);
+    if (!e.empty() && e[0] == L'.') e = e.substr(1);
+    if (e.empty()) return L"";
+    std::wstring low = e;
+    for (wchar_t& c : low) c = towlower(c);
+    if (low == L"na" || low == L"none" || low == L"unknown_video" ||
+        low == L"m3u8" || low == L"mpd" || low == L"part" || low == L"ytdl") {
+        return L"";
+    }
+    std::wstring up = e;
+    for (wchar_t& c : up) c = towupper(c);
+    return up;
+}
+
+bool ParsePositiveInt(const std::wstring& s, int& outVal) {
+    std::wstring t = Utils::Trim(s);
+    if (t.empty()) return false;
+    for (wchar_t c : t) {
+        if (!iswdigit(c)) return false;
+    }
+    try {
+        long v = std::stol(t);
+        if (v > 0 && v < 100000) {
+            outVal = (int)v;
+            return true;
+        }
+    } catch (...) {}
+    return false;
+}
+
+bool ParsePositiveDouble(const std::wstring& s, double& outVal) {
+    std::wstring t = Utils::Trim(s);
+    if (t.empty()) return false;
+    std::wstring low = t;
+    for (wchar_t& c : low) c = towlower(c);
+    if (low == L"na" || low == L"none" || low == L"n/a") return false;
+    try {
+        double v = std::stod(t);
+        if (v > 0.0 && v < 1000000000.0) {
+            outVal = v;
+            return true;
+        }
+    } catch (...) {}
+    return false;
+}
+
+std::wstring RunQuickProbeProcess(const std::wstring& exePath, const std::wstring& args, const std::wstring& workDir, DWORD timeoutMs) {
+    if (exePath.empty() || !Utils::FileExists(exePath)) return L"";
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return L"";
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = { 0 };
+    std::wstring cmd = L"\"" + exePath + L"\" " + args;
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    BOOL ok = CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, TRUE,
+                             CREATE_NO_WINDOW, NULL,
+                             workDir.empty() ? NULL : workDir.c_str(), &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) {
+        CloseHandle(hRead);
+        return L"";
+    }
+
+    std::string out;
+    char buf[2048];
+    DWORD startTick = GetTickCount();
+    while (true) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL)) break;
+        if (avail > 0) {
+            DWORD rd = 0;
+            DWORD toRead = (std::min)((DWORD)(sizeof(buf) - 1), avail);
+            if (ReadFile(hRead, buf, toRead, &rd, NULL) && rd > 0) {
+                out.append(buf, rd);
+                if (out.size() > 32768) break;
+            }
+        } else {
+            if (WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0) {
+                while (PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                    DWORD rd = 0;
+                    DWORD toRead = (std::min)((DWORD)(sizeof(buf) - 1), avail);
+                    if (ReadFile(hRead, buf, toRead, &rd, NULL) && rd > 0) out.append(buf, rd);
+                    else break;
+                }
+                break;
+            }
+        }
+        if (GetTickCount() - startTick > timeoutMs) {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+    }
+
+    WaitForSingleObject(pi.hProcess, 300);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(hRead);
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, out.c_str(), (int)out.size(), NULL, 0);
+    if (wlen <= 0) return L"";
+    std::wstring wout(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, out.c_str(), (int)out.size(), &wout[0], wlen);
+    return wout;
+}
+
+} // namespace
+
+std::wstring QueueManager::FormatMediaInfoBadge(const std::wstring& ext, int width, int height, const std::wstring& resolutionHint, double audioBitrateKbps, bool isAudioOnly) {
+    std::wstring extLabel = UpperExtLabel(ext);
+
+    if (isAudioOnly) {
+        std::wstring brLabel;
+        if (audioBitrateKbps >= 8.0) {
+            int kbps = (int)(audioBitrateKbps + 0.5);
+            brLabel = std::to_wstring(kbps) + L" kbps";
+        }
+        if (!extLabel.empty() && !brLabel.empty()) return extLabel + L" \x2022 " + brLabel;
+        return !extLabel.empty() ? extLabel : brLabel;
+    }
+
+    int w = width;
+    int h = height;
+    if ((w <= 0 || h <= 0) && !resolutionHint.empty()) {
+        std::wstring hintLow = resolutionHint;
+        for (wchar_t& c : hintLow) c = towlower(c);
+        size_t xPos = hintLow.find(L'x');
+        if (xPos != std::wstring::npos) {
+            int pw = 0, ph = 0;
+            if (ParsePositiveInt(hintLow.substr(0, xPos), pw) &&
+                ParsePositiveInt(hintLow.substr(xPos + 1), ph)) {
+                w = pw;
+                h = ph;
+            }
+        }
+    }
+
+    std::wstring resLabel;
+    if (w > 0 && h > 0) {
+        bool isStandardLandscape = (w >= h) &&
+            (h == 2160 || h == 1440 || h == 1080 || h == 720 || h == 540 || h == 480 || h == 360 || h == 240 || h == 144);
+        if (isStandardLandscape) {
+            resLabel = std::to_wstring(h) + L"p";
+        } else {
+            resLabel = std::to_wstring(w) + L"x" + std::to_wstring(h);
+        }
+    } else if (h > 0) {
+        resLabel = std::to_wstring(h) + L"p";
+    }
+
+    if (!extLabel.empty() && !resLabel.empty()) return extLabel + L" \x2022 " + resLabel;
+    return !extLabel.empty() ? extLabel : resLabel;
+}
+
+bool QueueManager::ParseYtDlpMetaLine(const std::wstring& payload, int formatCode, std::wstring& outMediaInfo, bool& outIsAudioOnly) {
+    // Format: ext|width|height|resolution|abr|tbr|vcodec|acodec
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    while (start <= payload.size()) {
+        size_t bar = payload.find(L'|', start);
+        if (bar == std::wstring::npos) {
+            parts.push_back(Utils::Trim(payload.substr(start)));
+            break;
+        }
+        parts.push_back(Utils::Trim(payload.substr(start, bar - start)));
+        start = bar + 1;
+    }
+    if (parts.size() < 6) return false;
+
+    std::wstring ext = parts[0];
+    int width = 0, height = 0;
+    ParsePositiveInt(parts[1], width);
+    ParsePositiveInt(parts[2], height);
+    std::wstring resHint = parts[3];
+    double abr = 0.0, tbr = 0.0;
+    ParsePositiveDouble(parts[4], abr);
+    ParsePositiveDouble(parts[5], tbr);
+    std::wstring vcodec = (parts.size() > 6) ? parts[6] : L"";
+    for (wchar_t& c : vcodec) c = towlower(c);
+    std::wstring resHintLow = resHint;
+    for (wchar_t& c : resHintLow) c = towlower(c);
+
+    bool audioOnly = (formatCode == 2 || formatCode == 3) ||
+                     (vcodec == L"none") ||
+                     (resHintLow == L"audio only") ||
+                     IsAudioExtensionW(ext);
+
+    if (formatCode == 2) {
+        ext = L"mp3";
+    }
+
+    double bitrateKbps = (abr > 0.0) ? abr : tbr;
+    std::wstring badge = FormatMediaInfoBadge(ext, width, height, resHint, bitrateKbps, audioOnly);
+    if (badge.empty()) return false;
+
+    outMediaInfo = badge;
+    outIsAudioOnly = audioOnly;
+    return true;
+}
+
+bool QueueManager::ProbeFileMediaInfo(const std::wstring& filePath, int formatCode, const std::wstring& appDir, std::wstring& outMediaInfo, bool& outIsAudioOnly) {
+    if (filePath.empty() || !Utils::FileExists(filePath)) return false;
+
+    std::wstring ext = Utils::GetFileExtension(filePath);
+    bool audioOnly = (formatCode == 2 || formatCode == 3) || IsAudioExtensionW(ext);
+    int width = 0, height = 0;
+    double audioKbps = 0.0;
+    double formatKbps = 0.0;
+    bool hasVideoStream = false;
+
+    auto ffprobeComp = Utils::ResolveComponent(appDir, L"ffprobe.exe");
+    if (ffprobeComp.found) {
+        std::wstring args = L"-v error -show_entries stream=codec_type,width,height,bit_rate:format=bit_rate -of default=noprint_wrappers=1 \"" + filePath + L"\"";
+        std::wstring out = RunQuickProbeProcess(ffprobeComp.path, args, appDir, 2000);
+        std::wstringstream ss(out);
+        std::wstring line;
+        std::wstring curType;
+        while (std::getline(ss, line)) {
+            line = Utils::Trim(line);
+            if (line.rfind(L"codec_type=", 0) == 0) {
+                curType = line.substr(11);
+                if (curType == L"video") hasVideoStream = true;
+            } else if (line.rfind(L"width=", 0) == 0 && curType == L"video") {
+                int v = 0;
+                if (ParsePositiveInt(line.substr(6), v) && width == 0) width = v;
+            } else if (line.rfind(L"height=", 0) == 0 && curType == L"video") {
+                int v = 0;
+                if (ParsePositiveInt(line.substr(7), v) && height == 0) height = v;
+            } else if (line.rfind(L"bit_rate=", 0) == 0) {
+                double bps = 0.0;
+                if (ParsePositiveDouble(line.substr(9), bps)) {
+                    double kbps = bps / 1000.0;
+                    if (curType == L"audio" && audioKbps <= 0.0) {
+                        audioKbps = kbps;
+                    } else if (formatKbps <= 0.0) {
+                        formatKbps = kbps;
+                    }
+                }
+            }
+        }
+        if (hasVideoStream && !IsAudioExtensionW(ext)) {
+            audioOnly = false;
+        } else if (!hasVideoStream && (audioKbps > 0.0 || formatKbps > 0.0)) {
+            audioOnly = true;
+        }
+    } else {
+        // Fallback: fast ffmpeg -i header probe
+        auto ffmpegComp = Utils::ResolveComponent(appDir, L"ffmpeg.exe");
+        if (ffmpegComp.found) {
+            std::wstring out = RunQuickProbeProcess(ffmpegComp.path, L"-hide_banner -i \"" + filePath + L"\"", appDir, 2000);
+            std::wstringstream ss(out);
+            std::wstring line;
+            while (std::getline(ss, line)) {
+                if (line.find(L"Video:") != std::wstring::npos) {
+                    hasVideoStream = true;
+                    // Look for ", WxH" pattern
+                    for (size_t i = 0; i < line.size(); ++i) {
+                        if (line[i] == L'x' && i > 1 && i + 1 < line.size() && iswdigit(line[i - 1]) && iswdigit(line[i + 1])) {
+                            size_t l = i - 1;
+                            while (l > 0 && iswdigit(line[l - 1])) l--;
+                            size_t r = i + 1;
+                            while (r < line.size() && iswdigit(line[r])) r++;
+                            int pw = 0, ph = 0;
+                            if (ParsePositiveInt(line.substr(l, i - l), pw) &&
+                                ParsePositiveInt(line.substr(i + 1, r - (i + 1)), ph) &&
+                                pw >= 64 && ph >= 64) {
+                                width = pw;
+                                height = ph;
+                                break;
+                            }
+                        }
+                    }
+                } else if (line.find(L"Audio:") != std::wstring::npos || line.find(L"bitrate:") != std::wstring::npos) {
+                    size_t kbPos = line.find(L" kb/s");
+                    if (kbPos != std::wstring::npos && kbPos > 0) {
+                        size_t l = kbPos;
+                        while (l > 0 && (iswdigit(line[l - 1]) || line[l - 1] == L'.')) l--;
+                        double kbps = 0.0;
+                        if (ParsePositiveDouble(line.substr(l, kbPos - l), kbps)) {
+                            if (line.find(L"Audio:") != std::wstring::npos && audioKbps <= 0.0) audioKbps = kbps;
+                            else if (formatKbps <= 0.0) formatKbps = kbps;
+                        }
+                    }
+                }
+            }
+            if (hasVideoStream && !IsAudioExtensionW(ext)) audioOnly = false;
+        }
+    }
+
+    double finalBr = (audioKbps > 0.0) ? audioKbps : formatKbps;
+    std::wstring badge = FormatMediaInfoBadge(ext, width, height, L"", finalBr, audioOnly);
+    if (badge.empty()) return false;
+
+    outMediaInfo = badge;
+    outIsAudioOnly = audioOnly;
+    return true;
+}
 
 QueueManager::QueueManager() {
 }
@@ -11,9 +333,25 @@ QueueManager::~QueueManager() {
     Shutdown();
 }
 
-void QueueManager::TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess) {
-    if (pid != 0) {
-        std::wstring killCmd = L"taskkill /F /T /PID " + std::to_wstring(pid);
+void QueueManager::TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess, HANDLE hDupJob) {
+    // 1. Kernel-level Windows Job Object termination: instant (<1ms) kill of entire process tree
+    //    (including PyInstaller bootloader children, deno.exe, and ffmpeg.exe even if parent PID exited)
+    bool killedByJob = false;
+    if (hDupJob != NULL) {
+        if (TerminateJobObject(hDupJob, 1)) {
+            killedByJob = true;
+        }
+        CloseHandle(hDupJob);
+    }
+
+    // 2. Fallback / reinforcement via explicit System32 taskkill.exe if Job Object was unavailable
+    if (!killedByJob && pid != 0) {
+        wchar_t sysDir[MAX_PATH] = { 0 };
+        UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+        std::wstring taskkillExe = (sysLen > 0 && sysLen < MAX_PATH)
+                                   ? (std::wstring(sysDir) + L"\\taskkill.exe")
+                                   : L"taskkill.exe";
+        std::wstring killCmd = L"\"" + taskkillExe + L"\" /F /T /PID " + std::to_wstring(pid);
         STARTUPINFOW si = { sizeof(si) };
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
@@ -26,8 +364,11 @@ void QueueManager::TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess) {
             CloseHandle(pi.hThread);
         }
     }
+
     if (hDupProcess != NULL) {
-        TerminateProcess(hDupProcess, 1);
+        if (!killedByJob) {
+            TerminateProcess(hDupProcess, 1);
+        }
         CloseHandle(hDupProcess);
     }
 }
@@ -35,19 +376,28 @@ void QueueManager::TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess) {
 void QueueManager::Shutdown() {
     m_shuttingDown = true;
 
-    std::vector<std::pair<DWORD, HANDLE>> toKill;
+    struct KillTarget {
+        DWORD pid = 0;
+        HANDLE hProc = NULL;
+        HANDLE hJob = NULL;
+    };
+    std::vector<KillTarget> toKill;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_notifyHwnd = NULL;
         for (auto& item : m_items) {
             if (item->status == ItemStatus::Downloading) {
                 item->isCancelled = true;
-                HANDLE hDup = NULL;
+                KillTarget kt;
+                kt.pid = item->processId;
                 if (item->hProcess != NULL) {
-                    DuplicateHandle(GetCurrentProcess(), item->hProcess, GetCurrentProcess(), &hDup, PROCESS_TERMINATE, FALSE, 0);
+                    DuplicateHandle(GetCurrentProcess(), item->hProcess, GetCurrentProcess(), &kt.hProc, PROCESS_TERMINATE, FALSE, 0);
                 }
-                if (item->processId != 0 || hDup != NULL) {
-                    toKill.emplace_back(item->processId, hDup);
+                if (item->hJob != NULL) {
+                    DuplicateHandle(GetCurrentProcess(), item->hJob, GetCurrentProcess(), &kt.hJob, JOB_OBJECT_TERMINATE, FALSE, 0);
+                }
+                if (kt.pid != 0 || kt.hProc != NULL || kt.hJob != NULL) {
+                    toKill.push_back(kt);
                 }
             }
         }
@@ -55,7 +405,7 @@ void QueueManager::Shutdown() {
 
     // Always terminate child process trees OUTSIDE m_mutex to prevent deadlocks
     for (auto& entry : toKill) {
-        TerminateProcessTreeExternal(entry.first, entry.second);
+        TerminateProcessTreeExternal(entry.pid, entry.hProc, entry.hJob);
     }
 
     // Wait cleanly for detached workers to exit before destroying QueueManager members
@@ -314,6 +664,7 @@ int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFil
     item->url = url;
     item->customFilename = customFilename;
     item->formatCode = formatCode;
+    item->isAudioOnly = (formatCode == 2 || formatCode == 3);
     item->saveDirectory = saveDir;
     item->referer = referer;
     item->dateAdded = Utils::GetCurrentDateTimeString();
@@ -355,6 +706,7 @@ int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFil
 
 void QueueManager::CancelItem(int itemId) {
     HANDLE hProcToKill = NULL;
+    HANDLE hJobToKill = NULL;
     DWORD pidToKill = 0;
 
     {
@@ -363,9 +715,12 @@ void QueueManager::CancelItem(int itemId) {
             if (item->id == itemId) {
                 if (item->status == ItemStatus::Downloading) {
                     item->isCancelled = true;
-                    item->statusText = L"Cancelling...";
+                    item->statusText = L"Canceling...";
                     if (item->hProcess != NULL) {
                         DuplicateHandle(GetCurrentProcess(), item->hProcess, GetCurrentProcess(), &hProcToKill, PROCESS_TERMINATE, FALSE, 0);
+                    }
+                    if (item->hJob != NULL) {
+                        DuplicateHandle(GetCurrentProcess(), item->hJob, GetCurrentProcess(), &hJobToKill, JOB_OBJECT_TERMINATE, FALSE, 0);
                     }
                     pidToKill = item->processId;
                     if (m_notifyHwnd) {
@@ -373,7 +728,7 @@ void QueueManager::CancelItem(int itemId) {
                     }
                 } else if (item->status == ItemStatus::Queued) {
                     item->status = ItemStatus::Cancelled;
-                    item->statusText = L"Cancelled";
+                    item->statusText = L"Canceled";
                     item->isCancelled = true;
                     if (m_notifyHwnd) {
                         PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
@@ -385,7 +740,7 @@ void QueueManager::CancelItem(int itemId) {
     }
 
     // Kill process tree OUTSIDE the lock to prevent deadlock with UI thread or WorkerThread
-    TerminateProcessTreeExternal(pidToKill, hProcToKill);
+    TerminateProcessTreeExternal(pidToKill, hProcToKill, hJobToKill);
 
     ProcessQueue();
 }
@@ -402,6 +757,8 @@ bool QueueManager::RetryItem(int itemId) {
                 item->status = ItemStatus::Queued;
                 item->statusText = L"Queued";
                 item->errorReason.clear();
+                item->mediaInfo.clear();
+                item->isAudioOnly = (item->formatCode == 2 || item->formatCode == 3);
                 item->progress = 0.0f;
                 item->sizeStr = L"-";
                 item->speedEtaStr = L"-";
@@ -428,6 +785,7 @@ bool QueueManager::RetryItem(int itemId) {
 bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
     std::shared_ptr<QueueItem> target;
     HANDLE hProcToKill = NULL;
+    HANDLE hJobToKill = NULL;
     DWORD pidToKill = 0;
     std::wstring fullPathToDelete;
     std::wstring jobDirToClean;
@@ -442,6 +800,9 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
                     if (target->hProcess != NULL) {
                         DuplicateHandle(GetCurrentProcess(), target->hProcess, GetCurrentProcess(), &hProcToKill, PROCESS_TERMINATE, FALSE, 0);
                     }
+                    if (target->hJob != NULL) {
+                        DuplicateHandle(GetCurrentProcess(), target->hJob, GetCurrentProcess(), &hJobToKill, JOB_OBJECT_TERMINATE, FALSE, 0);
+                    }
                     pidToKill = target->processId;
                 }
                 fullPathToDelete = target->fullPath;
@@ -454,7 +815,7 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
     }
 
     // Terminate process tree OUTSIDE the lock
-    TerminateProcessTreeExternal(pidToKill, hProcToKill);
+    TerminateProcessTreeExternal(pidToKill, hProcToKill, hJobToKill);
 
     if (target && deleteFileFromDisk) {
         if (!fullPathToDelete.empty() && Utils::FileExists(fullPathToDelete)) {
@@ -622,6 +983,8 @@ QueueItemSnapshot QueueManager::MakeSnapshotLocked(const QueueItem& item) {
     s.referer = item.referer;
     s.formatStr = item.formatStr;
     s.formatCode = item.formatCode;
+    s.mediaInfo = item.mediaInfo;
+    s.isAudioOnly = item.isAudioOnly;
     s.saveDirectory = item.saveDirectory;
     s.sizeStr = item.sizeStr;
     s.speedEtaStr = item.speedEtaStr;
@@ -753,6 +1116,12 @@ void QueueManager::LoadInitialHistory(const std::vector<HistoryItem>& histList) 
             item->formatCode = 0;
         }
         item->fullPath = h.fullPath;
+        item->isAudioOnly = (item->formatCode == 2 || item->formatCode == 3) || IsAudioExtensionW(Utils::GetFileExtension(h.fullPath));
+        if (!h.mediaInfo.empty()) {
+            item->mediaInfo = h.mediaInfo;
+        } else if (!h.fullPath.empty()) {
+            item->mediaInfo = UpperExtLabel(Utils::GetFileExtension(h.fullPath));
+        }
         item->sizeStr = h.sizeStr.empty() ? L"-" : h.sizeStr;
         item->dateAdded = h.date;
 
@@ -880,10 +1249,11 @@ int QueueManager::GetActiveCount() {
 void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<QueueItem> item) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Only log non-progress lines or final completion to avoid giant log files
+    // Only log non-progress, non-internal-meta lines to keep log clean and bounded
     // Memory protection: Cap in-memory log to 16KB with sliding window trimming
     bool isProgressLine = (line.find(L"[download]") != std::wstring::npos && line.find(L"%") != std::wstring::npos && line.find(L"100%") == std::wstring::npos);
-    if (!isProgressLine) {
+    bool isInternalMeta = (line.find(L"[AVD_META] ") != std::wstring::npos);
+    if (!isProgressLine && !isInternalMeta) {
         if (item->logOutput.size() > 16384) {
             std::wstring header = item->logOutput.substr(0, 2048);
             std::wstring tail = item->logOutput.substr(item->logOutput.size() - 8192);
@@ -961,13 +1331,33 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
             if (atPos != std::wstring::npos) {
                 if (etaPos != std::wstring::npos) {
                     std::wstring speed = Utils::Trim(rest.substr(atPos + 2, etaPos - (atPos + 2)));
-                    std::wstring eta = Utils::Trim(rest.substr(etaPos + 3));
-                    item->speedEtaStr = speed + L" (" + eta + L")";
+                    std::wstring etaPart = Utils::Trim(rest.substr(etaPos + 3));
+                    // Cleanly split optional trailing "(frag X/Y)" to avoid nested parentheses
+                    size_t fragOpen = etaPart.find(L"(frag ");
+                    if (fragOpen != std::wstring::npos) {
+                        std::wstring etaOnly = Utils::Trim(etaPart.substr(0, fragOpen));
+                        std::wstring fragText = Utils::Trim(etaPart.substr(fragOpen + 1));
+                        if (!fragText.empty() && fragText.back() == L')') fragText.pop_back();
+                        item->speedEtaStr = speed + L"  \x2022  ETA " + etaOnly + L"  \x2022  " + fragText;
+                    } else {
+                        item->speedEtaStr = speed + L"  \x2022  ETA " + etaPart;
+                    }
                 } else {
                     item->speedEtaStr = Utils::Trim(rest.substr(atPos + 2));
                 }
             }
         } catch (...) {
+        }
+    }
+
+    // Check [AVD_META] ext|width|height|resolution|abr|tbr|vcodec|acodec
+    size_t metaPos = line.find(L"[AVD_META] ");
+    if (metaPos != std::wstring::npos) {
+        std::wstring parsedMeta;
+        bool parsedAudio = false;
+        if (ParseYtDlpMetaLine(line.substr(metaPos + 11), item->formatCode, parsedMeta, parsedAudio)) {
+            item->mediaInfo = parsedMeta;
+            item->isAudioOnly = parsedAudio;
         }
     }
 
@@ -1167,8 +1557,10 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     // Stage output and temp fragments inside isolated jobDir; finalized atomically into saveDir on completion
     std::wstring pathArgs = L"-P \"home:" + jobDir + L"\" -P \"temp:" + jobDir + L"\" ";
 
-    std::wstring cmdLine = L"\"" + ytdlpExe + L"\" --no-overwrites --progress --newline --no-mtime "
+    std::wstring cmdLine = L"\"" + ytdlpExe + L"\" --no-simulate --no-overwrites --progress --newline --no-mtime "
                          + streamOptions
+                         + L"--print \"before_dl:[AVD_META] %(ext)s|%(width)s|%(height)s|%(resolution)s|%(abr)s|%(tbr)s|%(vcodec)s|%(acodec)s\" "
+                         + L"--print \"after_move:[AVD_META] %(ext)s|%(width)s|%(height)s|%(resolution)s|%(abr)s|%(tbr)s|%(vcodec)s|%(acodec)s\" "
                          + L"--print \"after_move:[AVD_FILE] %(filepath)s\" "
                          + denoArg + ffmpegArg + refererArg + formatArgs + pathArgs + L"-o " + outputFilenameTemplate + L" \"" + safeUrl + L"\"";
 
@@ -1177,7 +1569,7 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Cancelled;
-            item->statusText = L"Cancelled";
+            item->statusText = L"Canceled";
             if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
         }
         ProcessQueue();
@@ -1237,11 +1629,19 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Cancelled;
-            item->statusText = L"Cancelled";
+            item->statusText = L"Canceled";
             if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
         }
         ProcessQueue();
         return;
+    }
+
+    // Create a Job Object so Cancel / Shutdown terminates yt-dlp + PyInstaller children + ffmpeg + deno instantaneously
+    HANDLE hJob = CreateJobObjectW(NULL, NULL);
+    if (hJob != NULL) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
     BOOL created = CreateProcessW(
@@ -1250,7 +1650,7 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
         NULL,
         NULL,
         TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
         envBlock.empty() ? NULL : envBlock.data(),
         m_appDir.c_str(),
         &si,
@@ -1259,6 +1659,7 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     CloseHandle(hWritePipe);
 
     if (!created) {
+        if (hJob != NULL) CloseHandle(hJob);
         CloseHandle(hReadPipe);
         CleanJobTempDir(jobDir);
         {
@@ -1271,11 +1672,26 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
         return;
     }
 
+    if (hJob != NULL) {
+        if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
+            CloseHandle(hJob);
+            hJob = NULL;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         item->hProcess = pi.hProcess;
+        item->hJob = hJob;
         item->processId = pi.dwProcessId;
     }
+
+    // If Cancel arrived while CreateProcessW was initializing, kill immediately before resuming
+    if (item->isCancelled) {
+        if (hJob != NULL) TerminateJobObject(hJob, 1);
+        TerminateProcess(pi.hProcess, 1);
+    }
+    ResumeThread(pi.hThread);
 
     char buffer[4096];
     DWORD bytesRead = 0;
@@ -1317,21 +1733,12 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
 
     CloseHandle(hReadPipe);
 
-    // If cancelled during streaming, ensure child processes are terminated so WaitForSingleObject doesn't hang
+    // If cancelled during streaming, ensure entire child tree is terminated so WaitForSingleObject doesn't hang
     if (item->isCancelled) {
-        if (pi.dwProcessId != 0) {
-            std::wstring killCmd = L"taskkill /F /T /PID " + std::to_wstring(pi.dwProcessId);
-            STARTUPINFOW si = { sizeof(si) };
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pKill = { 0 };
-            std::vector<wchar_t> cmdBuf(killCmd.begin(), killCmd.end());
-            cmdBuf.push_back(L'\0');
-            if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pKill)) {
-                WaitForSingleObject(pKill.hProcess, 1000);
-                CloseHandle(pKill.hProcess);
-                CloseHandle(pKill.hThread);
-            }
+        if (hJob != NULL) {
+            TerminateJobObject(hJob, 1);
+        } else {
+            TerminateProcessTreeExternal(pi.dwProcessId, NULL, NULL);
         }
         TerminateProcess(pi.hProcess, 1);
     }
@@ -1341,25 +1748,28 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
 
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
     std::wstring stagedCandidate;
     bool wasCancelled = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         item->hProcess = NULL;
+        item->hJob = NULL;
         item->processId = 0;
         wasCancelled = item->isCancelled.load();
         stagedCandidate = item->stagedPath;
     }
+
+    if (hJob != NULL) CloseHandle(hJob);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
 
     if (wasCancelled) {
         CleanJobTempDir(jobDir);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             item->status = ItemStatus::Cancelled;
-            item->statusText = L"Cancelled";
+            item->statusText = L"Canceled";
+            item->progress = 0.0f;
             item->speedEtaStr = L"-";
         }
     } else if (exitCode == 0) {
@@ -1476,11 +1886,22 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
                     measuredSize = Utils::FormatFileSize(bytes);
                 }
 
+                // Probe final media file outside m_mutex to ensure exact format + resolution (video) / bitrate (audio)
+                std::wstring probedMeta;
+                bool probedAudio = false;
+                bool hasProbed = ProbeFileMediaInfo(finalDestPath, item->formatCode, appDirCopy, probedMeta, probedAudio);
+
                 std::lock_guard<std::mutex> lock(m_mutex);
                 item->fullPath = finalDestPath;
                 item->finalFilename = finalDestName;
                 if ((item->sizeStr == L"-" || item->sizeStr.empty()) && !measuredSize.empty()) {
                     item->sizeStr = measuredSize;
+                }
+                if (hasProbed && !probedMeta.empty()) {
+                    item->mediaInfo = probedMeta;
+                    item->isAudioOnly = probedAudio;
+                } else if (item->mediaInfo.empty()) {
+                    item->mediaInfo = UpperExtLabel(Utils::GetFileExtension(finalDestName));
                 }
 
                 std::wstring finalExt = Utils::GetFileExtension(finalDestName);

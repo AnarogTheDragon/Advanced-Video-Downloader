@@ -61,6 +61,7 @@
 #define IDM_CTX_COPY_URL        2006
 #define IDM_CTX_DELETE          2007
 #define IDM_CTX_RETRY           2008
+#define IDM_CTX_REMOVE          2009
 
 // Global State
 static HINSTANCE g_hInstance = NULL;
@@ -124,6 +125,7 @@ void OnRetryItem(int itemId);
 void OnRenameItem(int itemId);
 void OnInfoItem(int itemId);
 void OnOpenFolder(int itemId);
+void OnRemoveItem(int itemId);
 void OnDeleteItem(int itemId);
 void OnClearDone();
 void ShowComponentStatusDialog(int ctlId);
@@ -830,6 +832,7 @@ void SyncHistoryFile() {
             h.date = item.dateAdded;
             h.filename = item.finalFilename.empty() ? item.displayTitle : item.finalFilename;
             h.format = item.formatStr;
+            h.mediaInfo = item.mediaInfo;
             h.status = item.statusText;
             h.url = item.url;
             h.fullPath = item.fullPath;
@@ -1168,6 +1171,19 @@ void OnOpenFolder(int itemId) {
     ShellExecuteW(g_hMainWnd, L"open", g_configMgr.GetConfig().downloadFolder.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
+void OnRemoveItem(int itemId) {
+    if (itemId < 0) return;
+
+    QueueItemSnapshot item;
+    if (!g_queueMgr.GetItemSnapshot(itemId, item)) return;
+
+    // Remove strictly clears the entry from the list (never deletes files from disk)
+    g_queueMgr.DeleteItem(itemId, false);
+    g_cardListView.Refresh();
+    SyncHistoryFile();
+    UpdateSummaryBar();
+}
+
 void OnDeleteItem(int itemId) {
     if (itemId < 0) return;
 
@@ -1178,23 +1194,24 @@ void OnDeleteItem(int itemId) {
     bool deleteFromDisk = false;
 
     if (fileExistsOnDisk) {
-        int res = MessageBoxW(g_hMainWnd,
-            L"Do you also want to permanently delete the downloaded file from disk?\n\n"
-            L"• Click YES to delete the file from disk and remove from list.\n"
-            L"• Click NO to remove from list only (keep file on disk).\n"
-            L"• Click CANCEL to abort.",
-            L"AVD - Delete Confirmation",
-            MB_YESNOCANCEL | MB_ICONQUESTION
-        );
-
-        if (res == IDCANCEL) return;
-        deleteFromDisk = (res == IDYES);
+        std::wstring msg = L"Permanently delete this file from your device and remove it from the list?\n\n"
+                           L"File: " + item.fullPath + L"\n\n"
+                           L"This cannot be undone. Use 'Remove' if you only want to clear it from the list.";
+        int res = MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Delete File from Device", MB_YESNO | MB_ICONWARNING);
+        if (res != IDYES) return;
+        deleteFromDisk = true;
     } else {
-        // No file on disk (Queued, Failed, Cancelled, or Missing file): remove directly from list
         deleteFromDisk = false;
     }
 
     g_queueMgr.DeleteItem(itemId, deleteFromDisk);
+
+    if (deleteFromDisk && !item.fullPath.empty() && Utils::FileExists(item.fullPath)) {
+        MessageBoxW(g_hMainWnd,
+            L"The entry was removed from the list, but Windows could not delete the file on disk.\n"
+            L"Make sure it is not open in another program (such as a media player).",
+            L"AVD - Could Not Delete File", MB_OK | MB_ICONWARNING);
+    }
 
     g_cardListView.Refresh();
     SyncHistoryFile();
@@ -1605,6 +1622,11 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDC_BTN_OPEN_DIR:
                 case IDM_CTX_OPEN_DIR:
                     OnOpenFolder((int)lParam);
+                    break;
+
+                case IDC_CARD_REMOVE:
+                case IDM_CTX_REMOVE:
+                    OnRemoveItem((int)lParam);
                     break;
 
                 case IDC_CARD_DELETE:

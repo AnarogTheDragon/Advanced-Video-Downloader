@@ -21,6 +21,7 @@ struct HistoryItem {
     std::wstring date;
     std::wstring filename;
     std::wstring format;
+    std::wstring mediaInfo;
     std::wstring status;
     std::wstring url;
     std::wstring fullPath;

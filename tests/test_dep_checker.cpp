@@ -79,12 +79,16 @@ int main() {
     assert(Utils::PathsEqual(resYtDlp.path, L"E:\\AVD\\yt-dlp.exe"));
     std::wcout << L"[PASS] Priority 1: Component in program folder found and used: " << resYtDlp.path << std::endl;
 
-    // Test 2: System PATH fallback resolution (ffmpeg is in C:\ffmpeg\bin\ffmpeg.exe, not in E:\AVD)
-    auto resFFmpeg = Utils::ResolveComponent(L"E:\\AVD", L"ffmpeg.exe");
+    // Test 2: System PATH fallback resolution (use an empty mock app dir so local E:\AVD\ffmpeg.exe does not mask PATH)
+    std::wstring emptyMockDir = L"E:\\AVD\\build\\test_mock_empty_app";
+    CreateDirectoryW(L"E:\\AVD\\build", NULL);
+    CreateDirectoryW(emptyMockDir.c_str(), NULL);
+    auto resFFmpeg = Utils::ResolveComponent(emptyMockDir, L"ffmpeg.exe");
     assert(resFFmpeg.found);
     assert(!resFFmpeg.inProgramFolder);
     assert(resFFmpeg.inSystemPath);
     assert(!resFFmpeg.path.empty());
+    RemoveDirectoryW(emptyMockDir.c_str());
     std::wcout << L"[PASS] Priority 2: Component not in folder, found in system PATH and used: " << resFFmpeg.path << std::endl;
 
     // Test 3: Priority rule when component exists in BOTH program folder and system PATH

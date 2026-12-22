@@ -33,6 +33,8 @@ struct QueueItemSnapshot {
     std::wstring referer;
     std::wstring formatStr;
     int formatCode = 0;
+    std::wstring mediaInfo;      // e.g. "MP4 • 1080p" or "MP3 • 192 kbps"
+    bool isAudioOnly = false;
     std::wstring saveDirectory;
     std::wstring sizeStr = L"-";
     std::wstring speedEtaStr = L"-";
@@ -55,6 +57,8 @@ struct QueueItem {
     std::wstring referer;        // Optional HTTP referer passed by external integration
     std::wstring formatStr;      // "Auto", "MP4", "MP3", "Audio"
     int formatCode = 0;          // 0 = Auto, 1 = MP4, 2 = MP3, 3 = Audio
+    std::wstring mediaInfo;      // Container + resolution/bitrate badge (e.g. "MP4 • 1080p", "MP3 • 192 kbps")
+    bool isAudioOnly = false;
     std::wstring saveDirectory;
     std::wstring sizeStr = L"-";
     std::wstring speedEtaStr = L"-";
@@ -66,6 +70,7 @@ struct QueueItem {
     std::wstring logOutput;
 
     HANDLE hProcess = NULL;
+    HANDLE hJob = NULL;
     DWORD processId = 0;
     std::atomic<bool> isCancelled{false};
 };
@@ -115,9 +120,14 @@ public:
     bool AreComponentsReady() const;
     int GetActiveCount();
 
+    // Media metadata formatting helpers (unit-testable)
+    static std::wstring FormatMediaInfoBadge(const std::wstring& ext, int width, int height, const std::wstring& resolutionHint, double audioBitrateKbps, bool isAudioOnly);
+    static bool ParseYtDlpMetaLine(const std::wstring& payload, int formatCode, std::wstring& outMediaInfo, bool& outIsAudioOnly);
+    static bool ProbeFileMediaInfo(const std::wstring& filePath, int formatCode, const std::wstring& appDir, std::wstring& outMediaInfo, bool& outIsAudioOnly);
+
 private:
     static QueueItemSnapshot MakeSnapshotLocked(const QueueItem& item);
-    static void TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess);
+    static void TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess, HANDLE hDupJob);
     void WorkerThread(std::shared_ptr<QueueItem> item);
     void ParseWorkerLine(const std::wstring& line, std::shared_ptr<QueueItem> item);
     void CleanOrphanedTempFiles();

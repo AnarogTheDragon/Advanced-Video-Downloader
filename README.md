@@ -1,4 +1,4 @@
-# AVD — Advanced Video Downloader
+# AVD - Advanced Video Downloader
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078d4)](https://github.com/AnarogTheDragon/Advanced-Video-Downloader)
 [![Written in C++17](https://img.shields.io/badge/C%2B%2B-17%20%7C%20Win32%20%2F%20GDI-6366f1)](https://github.com/AnarogTheDragon/Advanced-Video-Downloader)
@@ -13,25 +13,25 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ## Features
 
 ### Native Win32 Queue & Card Interface
-- **Double-Buffered Card List (`CardListView`)**: Crisp, flicker-free download cards displaying title/source URL, live progress bar, download speed & ETA, file size, format badge, and completion date.
-- **Quick Inline Actions & Context Menu**: One-click **Play** (opens in default media player), **Open** (highlights file in Explorer), **Rename**, **Copy Link**, **Info** (full yt-dlp log & diagnostic debug export), **Cancel / Retry**, and **Delete**.
-- **Configurable Concurrency**: Select **1 (Sequential)** up to **4 Parallel** downloads from the UI (`MaxConcurrent` supports `1–8` slots in `config.ini`).
-- **Music-Player Style Pause / Resume Queue**: Toggle **`⏸ Pause Queue`** / **`▶ Resume Queue`** to finish currently active downloads undisturbed while holding queued items until resumed—state persists cleanly across restarts (`QueuePaused`).
+- **Double-Buffered Card List (`CardListView`)**: Crisp, flicker-free download cards displaying title/source URL, colored media format/resolution/bitrate badge (for example `MP4 • 1080p` or `MP3 • 192 kbps`), live progress bar, download speed and ETA, file size, format preset badge, and completion date.
+- **Quick Inline Actions & Context Menu**: One-click **Play** (opens in default media player), **Folder** (highlights file in Explorer), **Rename**, **Copy**, **Info** (full yt-dlp log and diagnostic debug export), **Cancel / Retry**, **Remove** (clears entry from the list while keeping the file on disk), and **Delete** (deletes the file from disk and removes it from the list).
+- **Configurable Concurrency**: Select **1 (Sequential)** up to **4 Parallel** downloads from the UI (`MaxConcurrent` supports `1-8` slots in `config.ini`).
+- **Music-Player Style Pause / Resume Queue**: Toggle **`⏸ Pause Queue`** / **`▶ Resume Queue`** to finish currently active downloads undisturbed while holding queued items until resumed (state persists cleanly across restarts via `QueuePaused`).
 - **Smart Deduplication & Collision-Free Saving**: Skips URLs already active/queued; downloads inside isolated per-job temp folders before atomic collision-free moves (`video (1).mp4`, `video (2).mp4`) so distinct streams never overwrite or falsely skip existing files. Dotted titles and full format extensions are always preserved, and duplicate URLs support safe in-place renaming.
 
 ### Fast URL Ingestion & Smart Autonaming
 - **Multi-Source Batch Queueing**: Enter/paste URLs directly, click **Paste**, press `Ctrl+V` outside edit boxes with **Auto-queue on Ctrl+V** enabled (never interferes with normal pasting inside URL, Autoname, or Folder text boxes), drag & drop `.txt` files onto the window, or click **Import .txt...**.
 - **Format Presets**:
-  - **Auto (Best / Original)** — Original highest-quality stream
-  - **Video (MP4)** — Standard H.264/AAC MP4 (`-S "res,ext:mp4:m4a"`)
-  - **Audio (MP3)** — Extracted MP3 audio track (`-x --audio-format mp3`)
-  - **Audio (Lossless/Best)** — Best native audio track (`-x`)
+  - **Auto (Best / Original)**: Original highest-quality stream
+  - **Video (MP4)**: Standard H.264/AAC MP4 (`-S "res,ext:mp4:m4a"`)
+  - **Audio (MP3)**: Extracted MP3 audio track (`-x --audio-format mp3`)
+  - **Audio (Lossless/Best)**: Best native audio track (`-x`)
 - **Sequential Autonaming**: Increment patterns automatically (e.g., `video1` → `video2`, `Guide video` → `Guide video 1`, `Episode-01` → `Episode-02`).
 
 ### Portable Architecture & Windows Safety
 - **Zero-Bloat Portability**: Stores settings and download history locally in `config.ini` and `history.ini` beside `AVD.exe`, and routes temporary fragments and Deno caches into a local `temp/` folder (`DENO_DIR`).
 - **Isolated Child Process Environment**: Builds an isolated Unicode environment block (`PYTHONIOENCODING=utf-8`, `PYTHONUTF8=1`, `DENO_DIR`, prepended component directories) without mutating your system `PATH`.
-- **Windows Path & Filename Defense**: Inspects application and save folders for `MAX_PATH` hazards, trailing dots/spaces, and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`), while preserving normal punctuation (`_`, `.`, `'`, `-`, `( )`, `[ ]`, `&`, `%`, Unicode) in filenames and folders.
+- **Windows Path & Filename Defense**: Inspects application and save folders for `MAX_PATH` hazards, trailing dots/spaces, and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`), while preserving normal punctuation (`_`, `.`, `'`, `-`, `( )`, `[ ]`, `&`, `%`, Unicode) in filenames and folders.
 - **Process Tree Quarantine**: Cancelling an item terminates `yt-dlp.exe` along with spawned `deno.exe` / `ffmpeg.exe` child processes cleanly via `taskkill /F /T /PID`.
 
 ### Browser Extension & External IPC Integration
@@ -40,9 +40,9 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ### Component Status, Automatic Setup & Self-Update
 - **Status Pills (`AVD`, `yt-dlp`, `Deno`, `FFmpeg`)**: Two-row bottom status bar with live color-coded indicators (**Green** up to date, **Yellow** update available, **Blue** downloading/extracting, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and bounded troubleshooting logs.
 - **Zero-Friction First-Run Setup**: When launched in a fresh folder without `yt-dlp.exe`, `deno.exe`, or `ffmpeg.exe`, AVD automatically downloads, unpacks, verifies, and installs the missing tools directly beside `AVD.exe` in the background (never modifying your system `PATH` and letting you queue links immediately).
-- **Direct GitHub Release Updates & ZIP Unpacking**: Downloads verified Windows x64 release assets directly over HTTPS from official GitHub hosts (`yt-dlp.exe`, `deno-x86_64-pc-windows-msvc.zip`, `ffmpeg-*-essentials_build.zip` including `ffprobe.exe`), validates ZIP/PE headers, unpacks via native Windows `tar.exe` (with PowerShell fallback), and atomically swaps binaries with rollback protection—plus redirect fallback if the unauthenticated GitHub API hits `HTTP 403` rate limits.
+- **Direct GitHub Release Updates & ZIP Unpacking**: Downloads verified Windows x64 release assets directly over HTTPS from official GitHub hosts (`yt-dlp.exe`, `deno-x86_64-pc-windows-msvc.zip`, `ffmpeg-*-essentials_build.zip` including `ffprobe.exe`), validates ZIP/PE headers, unpacks via native Windows `tar.exe` (with PowerShell fallback), and atomically swaps binaries with rollback protection, plus redirect fallback if the unauthenticated GitHub API hits `HTTP 403` rate limits.
 - **Global `PATH` Protection & Local Shadowing**: AVD **never modifies or overwrites** binaries located in your global system `PATH`. If an older tool is detected in `PATH`, clicking **`Install Local`** downloads the newest version next to `AVD.exe` so AVD uses its own up-to-date local copy while leaving system-wide tools untouched.
-- **AVD Self-Update**: Clicking **`Update AVD`** downloads the verified x64 `AVD.exe` release, swaps the binary atomically with rollback safety, restarts into the new version, and cleans up `AVD.exe.old` automatically—with zero `.bat` scripts and zero `%TEMP%` litter.
+- **AVD Self-Update**: Clicking **`Update AVD`** downloads the verified x64 `AVD.exe` release, swaps the binary atomically with rollback safety, restarts into the new version, and cleans up `AVD.exe.old` automatically, with zero `.bat` scripts and zero `%TEMP%` litter.
 - **Manual Check-Only Control & Anti-MITM Default**: **Auto-check updates** stays disabled by default once tools are installed; click **`🔄 Check Updates`** whenever you want to check versions without auto-modifying files. Updates are safely gated while downloads are active to prevent file-lock corruption.
 
 ---
@@ -67,7 +67,7 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ### Option 1: Download Pre-Built Release (Recommended)
 1. Download **`AVD.exe`** from the [**Latest Release**](https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/latest).
 2. Place it in any portable folder on Windows 10/11 (e.g., `C:\Tools\AVD`).
-3. Run **`AVD.exe`** — any missing tools (`yt-dlp.exe`, `deno.exe`, `ffmpeg.exe`) are installed automatically into the same folder without modifying your Windows `PATH`. Downloaded media saves by default to `Downloads\` next to `AVD.exe` unless you choose a custom folder.
+3. Run **`AVD.exe`**: any missing tools (`yt-dlp.exe`, `deno.exe`, `ffmpeg.exe`) are installed automatically into the same folder without modifying your Windows `PATH`. Downloaded media saves by default to `Downloads\` next to `AVD.exe` unless you choose a custom folder.
 
 ### Option 2: Build from Source
 
@@ -121,7 +121,6 @@ Advanced-Video-Downloader/
 │   └── DEVELOPMENT_PLAN.md   # Engineering milestones & backlog
 ├── CMakeLists.txt            # Static CMake build configuration
 ├── build.bat                 # Convenience MinGW/CMake Windows build script
-├── AGENTS.md                 # AI coding agent operational contract & invariants
 └── LICENSE                   # MIT License
 ```
 
@@ -129,9 +128,9 @@ Advanced-Video-Downloader/
 
 ## Documentation
 
-- [System Architecture Specification](docs/ARCHITECTURE.md) — Threading topology, anonymous pipe IPC, child environment isolation, and queue state machine.
-- [Active Development Plan](docs/DEVELOPMENT_PLAN.md) — Completed milestones and upcoming priorities.
-- [Core Engine Reference (`src/README.md`)](src/README.md) — Class interfaces and invariants.
+- [System Architecture Specification](docs/ARCHITECTURE.md): Threading topology, anonymous pipe IPC, child environment isolation, and queue state machine.
+- [Active Development Plan](docs/DEVELOPMENT_PLAN.md): Completed milestones and upcoming priorities.
+- [Core Engine Reference (`src/README.md`)](src/README.md): Class interfaces and invariants.
 
 ---
 

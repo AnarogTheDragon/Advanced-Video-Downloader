@@ -374,7 +374,8 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
 
     // Row 3: Metadata
     std::wstring metaText = L"Status: " + item.statusText
-                          + L"   |   Format: " + item.formatStr
+                          + L"   |   Preset: " + item.formatStr
+                          + (item.mediaInfo.empty() ? L"" : (L"   |   Media: " + item.mediaInfo))
                           + L"   |   Size: " + item.sizeStr
                           + L"   |   Added: " + item.dateAdded;
 

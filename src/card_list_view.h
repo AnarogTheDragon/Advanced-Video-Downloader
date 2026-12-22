@@ -15,6 +15,7 @@
 #define IDC_CARD_RETRY      3006
 #define IDC_CARD_DELETE     3007
 #define IDC_CARD_COPY_URL   3008
+#define IDC_CARD_REMOVE     3009
 
 enum class CardButtonType {
     None = 0,
@@ -24,11 +25,13 @@ enum class CardButtonType {
     CopyUrl,
     Info,
     CancelRetry,
+    Remove,
     Delete
 };
 
 struct CardButtonRects {
     RECT rcDelete;
+    RECT rcRemove;
     RECT rcCancelRetry;
     RECT rcInfo;
     RECT rcCopyUrl;

@@ -145,6 +145,9 @@ std::vector<HistoryItem> ConfigManager::LoadHistory() {
         GetPrivateProfileStringW(section.c_str(), L"Format", L"", buf, 2048, m_historyPath.c_str());
         item.format = buf;
 
+        GetPrivateProfileStringW(section.c_str(), L"MediaInfo", L"", buf, 2048, m_historyPath.c_str());
+        item.mediaInfo = buf;
+
         GetPrivateProfileStringW(section.c_str(), L"Status", L"", buf, 2048, m_historyPath.c_str());
         item.status = buf;
 
@@ -175,6 +178,7 @@ void ConfigManager::AddHistoryItem(const HistoryItem& item) {
     WritePrivateProfileStringW(section.c_str(), L"Date", item.date.c_str(), m_historyPath.c_str());
     WritePrivateProfileStringW(section.c_str(), L"Filename", item.filename.c_str(), m_historyPath.c_str());
     WritePrivateProfileStringW(section.c_str(), L"Format", item.format.c_str(), m_historyPath.c_str());
+    WritePrivateProfileStringW(section.c_str(), L"MediaInfo", item.mediaInfo.c_str(), m_historyPath.c_str());
     WritePrivateProfileStringW(section.c_str(), L"Status", item.status.c_str(), m_historyPath.c_str());
     WritePrivateProfileStringW(section.c_str(), L"URL", item.url.c_str(), m_historyPath.c_str());
     WritePrivateProfileStringW(section.c_str(), L"FullPath", item.fullPath.c_str(), m_historyPath.c_str());
@@ -195,6 +199,7 @@ void ConfigManager::SaveAllHistory(const std::vector<HistoryItem>& items) {
         WritePrivateProfileStringW(section.c_str(), L"Date", item.date.c_str(), m_historyPath.c_str());
         WritePrivateProfileStringW(section.c_str(), L"Filename", item.filename.c_str(), m_historyPath.c_str());
         WritePrivateProfileStringW(section.c_str(), L"Format", item.format.c_str(), m_historyPath.c_str());
+        WritePrivateProfileStringW(section.c_str(), L"MediaInfo", item.mediaInfo.c_str(), m_historyPath.c_str());
         WritePrivateProfileStringW(section.c_str(), L"Status", item.status.c_str(), m_historyPath.c_str());
         WritePrivateProfileStringW(section.c_str(), L"URL", item.url.c_str(), m_historyPath.c_str());
         WritePrivateProfileStringW(section.c_str(), L"FullPath", item.fullPath.c_str(), m_historyPath.c_str());

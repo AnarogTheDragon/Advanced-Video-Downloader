@@ -343,7 +343,15 @@ int main() {
         // Cancel Queued item (previously caused recursive mutex self-deadlock / crash)
         qm.CancelItem(id1);
         assert(itm1->status == ItemStatus::Cancelled);
-        assert(itm1->statusText == L"Cancelled");
+        assert(itm1->statusText == L"Canceled");
+
+        // Verify Canceled item stays in list and can be retried cleanly
+        assert(qm.RetryItem(id1) == true);
+        assert(itm1->status == ItemStatus::Queued);
+        assert(itm1->statusText == L"Queued");
+        qm.CancelItem(id1);
+        assert(itm1->status == ItemStatus::Cancelled);
+        assert(itm1->statusText == L"Canceled");
 
         // Set item 2 to Failed, then Retry (previously caused recursive mutex self-deadlock / crash)
         itm2->status = ItemStatus::Failed;
@@ -952,6 +960,80 @@ int main() {
         std::wcout << L"[PASS] QueueManager snapshots, history formatCode restore, componentsReady gate & Shutdown\n";
     }
 
-    std::wcout << L"\nALL 19 UNIT TESTS PASSED SUCCESSFULLY!\n";
+    // 20. Test Media Metadata Badges (format/resolution/bitrate), yt-dlp Meta Parsing, and History Persistence
+    {
+        // A. Video & Audio badge formatting
+        assert(QueueManager::FormatMediaInfoBadge(L"mp4", 1920, 1080, L"", 128.0, false) == L"MP4 \u2022 1080p");
+        assert(QueueManager::FormatMediaInfoBadge(L"webm", 3840, 2160, L"", 160.0, false) == L"WEBM \u2022 2160p");
+        assert(QueueManager::FormatMediaInfoBadge(L"mp4", 560, 640, L"", 96.0, false) == L"MP4 \u2022 560x640");
+        assert(QueueManager::FormatMediaInfoBadge(L"mp4", 720, 1280, L"", 128.0, false) == L"MP4 \u2022 720x1280");
+        assert(QueueManager::FormatMediaInfoBadge(L"mp3", 0, 0, L"audio only", 192.4, true) == L"MP3 \u2022 192 kbps");
+        assert(QueueManager::FormatMediaInfoBadge(L"m4a", 0, 0, L"audio only", 127.8, true) == L"M4A \u2022 128 kbps");
+        assert(QueueManager::FormatMediaInfoBadge(L"mkv", 0, 0, L"", 0.0, false) == L"MKV");
+
+        // B. ParseYtDlpMetaLine parsing
+        std::wstring metaOut;
+        bool isAudioOut = false;
+        assert(QueueManager::ParseYtDlpMetaLine(L"mp4|1920|1080|1920x1080|128.5|4200|avc1|mp4a", 0, metaOut, isAudioOut));
+        assert(metaOut == L"MP4 \u2022 1080p");
+        assert(!isAudioOut);
+
+        assert(QueueManager::ParseYtDlpMetaLine(L"mp4|560|640|560x640|96|800|avc1|mp4a", 0, metaOut, isAudioOut));
+        assert(metaOut == L"MP4 \u2022 560x640");
+        assert(!isAudioOut);
+
+        assert(QueueManager::ParseYtDlpMetaLine(L"opus|NA|NA|audio only|160.2|160.2|none|opus", 0, metaOut, isAudioOut));
+        assert(metaOut == L"OPUS \u2022 160 kbps");
+        assert(isAudioOut);
+
+        // FormatCode 2 (MP3 preset) forces MP3 container badge on before_dl preview
+        assert(QueueManager::ParseYtDlpMetaLine(L"webm|NA|NA|audio only|192|192|none|opus", 2, metaOut, isAudioOut));
+        assert(metaOut == L"MP3 \u2022 192 kbps");
+        assert(isAudioOut);
+
+        // C. Persist and reload MediaInfo through history.ini + legacy extension fallback
+        ConfigManager cm2;
+
+        HistoryItem h1;
+        h1.date = L"2026-12-22 12:00:00";
+        h1.filename = L"movie.mp4";
+        h1.format = L"Auto";
+        h1.mediaInfo = L"MP4 \u2022 1080p";
+        h1.status = L"Completed";
+        h1.url = L"https://example.com/movie_1080p";
+        h1.fullPath = appDir + L"\\movie.mp4";
+        h1.sizeStr = L"120MiB";
+
+        HistoryItem h2;
+        h2.date = L"2026-12-22 12:05:00";
+        h2.filename = L"legacy_track.mp3";
+        h2.format = L"MP3";
+        h2.mediaInfo = L""; // legacy history record without MediaInfo
+        h2.status = L"Completed";
+        h2.url = L"https://example.com/legacy_track";
+        h2.fullPath = appDir + L"\\legacy_track.mp3";
+        h2.sizeStr = L"4.2MiB";
+
+        cm2.SaveAllHistory({ h1, h2 });
+        auto loaded = cm2.LoadHistory();
+        assert(loaded.size() == 2);
+        assert(loaded[0].mediaInfo == L"MP4 \u2022 1080p");
+        assert(loaded[1].mediaInfo.empty());
+        cm2.ClearHistory();
+
+        QueueManager qm2;
+        qm2.Init(NULL, appDir);
+        qm2.LoadInitialHistory(loaded);
+        auto snaps = qm2.GetAllItemSnapshots();
+        assert(snaps.size() == 2);
+        assert(snaps[0].mediaInfo == L"MP4 \u2022 1080p");
+        assert(!snaps[0].isAudioOnly);
+        assert(snaps[1].mediaInfo == L"MP3");
+        assert(snaps[1].isAudioOnly);
+
+        std::wcout << L"[PASS] Media Metadata Badges, yt-dlp Meta Parsing & History Persistence\n";
+    }
+
+    std::wcout << L"\nALL 20 UNIT TESTS PASSED SUCCESSFULLY!\n";
     return 0;
 }
