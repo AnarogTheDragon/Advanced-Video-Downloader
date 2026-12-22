@@ -10,19 +10,25 @@
 
 namespace Utils {
 
-std::wstring GetAppDir() {
-    wchar_t buffer[MAX_PATH];
-    DWORD len = GetModuleFileNameW(NULL, buffer, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        return L"";
-    }
-    for (int i = (int)len - 1; i >= 0; --i) {
-        if (buffer[i] == L'\\' || buffer[i] == L'/') {
-            buffer[i] = L'\0';
-            break;
+std::wstring GetCurrentExePath() {
+    std::vector<wchar_t> buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD len = GetModuleFileNameW(NULL, buf.data(), (DWORD)buf.size());
+        if (len == 0) return L"";
+        if (len < buf.size() - 1) {
+            return std::wstring(buf.data(), len);
         }
+        if (buf.size() >= 32768) return L"";
+        buf.resize(buf.size() * 2, L'\0');
     }
-    return std::wstring(buffer);
+}
+
+std::wstring GetAppDir() {
+    std::wstring exe = GetCurrentExePath();
+    if (exe.empty()) return L"";
+    size_t slash = exe.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"";
+    return exe.substr(0, slash);
 }
 
 std::wstring GetParentDir(const std::wstring& path) {
@@ -51,6 +57,130 @@ bool EnsureDirectoryExists(const std::wstring& path) {
     if (DirectoryExists(path)) return true;
     int res = SHCreateDirectoryExW(NULL, path.c_str(), NULL);
     return (res == ERROR_SUCCESS || res == ERROR_FILE_EXISTS || res == ERROR_ALREADY_EXISTS);
+}
+
+void DeleteDirectoryRecursive(const std::wstring& dirPath) {
+    if (dirPath.empty() || dirPath.length() <= 3 || !DirectoryExists(dirPath)) return;
+
+    std::wstring cleanDir = dirPath;
+    while (cleanDir.length() > 3 && (cleanDir.back() == L'\\' || cleanDir.back() == L'/')) {
+        cleanDir.pop_back();
+    }
+    if (cleanDir.length() <= 3) return;
+
+    std::wstring searchPattern = cleanDir + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            std::wstring entryPath = cleanDir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                // Never follow directory symlinks/junctions when recursively deleting
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    RemoveDirectoryW(entryPath.c_str());
+                } else {
+                    DeleteDirectoryRecursive(entryPath);
+                }
+            } else {
+                SetFileAttributesW(entryPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(entryPath.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    SetFileAttributesW(cleanDir.c_str(), FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(cleanDir.c_str());
+}
+
+bool IsPathInsideDirectory(const std::wstring& childPath, const std::wstring& parentDir) {
+    std::wstring c = NormalizePath(childPath);
+    std::wstring p = NormalizePath(parentDir);
+    if (c.empty() || p.empty()) return false;
+    while (p.length() > 3 && p.back() == L'\\') p.pop_back();
+    while (c.length() > 3 && c.back() == L'\\') c.pop_back();
+
+    if (c.length() <= p.length()) return false;
+    if (_wcsnicmp(c.c_str(), p.c_str(), p.length()) != 0) return false;
+    if (p.back() == L'\\') return true;
+    return (c[p.length()] == L'\\');
+}
+
+bool ValidatePEExecutable(const std::wstring& filePath, bool requireX64) {
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fsize = { 0 };
+    if (!GetFileSizeEx(hFile, &fsize) || fsize.QuadPart < 1024) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    BYTE dosHeader[64] = { 0 };
+    DWORD bytesRead = 0;
+    if (!ReadFile(hFile, dosHeader, sizeof(dosHeader), &bytesRead, NULL) || bytesRead < sizeof(dosHeader)) {
+        CloseHandle(hFile);
+        return false;
+    }
+    if (dosHeader[0] != 'M' || dosHeader[1] != 'Z') {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    DWORD peOffset = 0;
+    memcpy(&peOffset, dosHeader + 60, sizeof(DWORD));
+    if (peOffset < 64 || (LONGLONG)peOffset + 24 > fsize.QuadPart) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    LARGE_INTEGER seekPos;
+    seekPos.QuadPart = (LONGLONG)peOffset;
+    if (!SetFilePointerEx(hFile, seekPos, NULL, FILE_BEGIN)) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    BYTE peSigAndCoff[6] = { 0 };
+    if (!ReadFile(hFile, peSigAndCoff, sizeof(peSigAndCoff), &bytesRead, NULL) || bytesRead < sizeof(peSigAndCoff)) {
+        CloseHandle(hFile);
+        return false;
+    }
+    CloseHandle(hFile);
+
+    if (peSigAndCoff[0] != 'P' || peSigAndCoff[1] != 'E' || peSigAndCoff[2] != 0 || peSigAndCoff[3] != 0) {
+        return false;
+    }
+
+    WORD machine = 0;
+    memcpy(&machine, peSigAndCoff + 4, sizeof(WORD));
+    if (requireX64) {
+        return (machine == IMAGE_FILE_MACHINE_AMD64);
+    }
+    return (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_I386 || machine == IMAGE_FILE_MACHINE_ARM64);
+}
+
+bool ValidateZipFile(const std::wstring& filePath) {
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fsize = { 0 };
+    if (!GetFileSizeEx(hFile, &fsize) || fsize.QuadPart < 22) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    BYTE sig[4] = { 0 };
+    DWORD bytesRead = 0;
+    bool ok = ReadFile(hFile, sig, 4, &bytesRead, NULL) && bytesRead == 4 &&
+              sig[0] == 'P' && sig[1] == 'K' &&
+              ((sig[2] == 0x03 && sig[3] == 0x04) || (sig[2] == 0x05 && sig[3] == 0x06));
+    CloseHandle(hFile);
+    return ok;
 }
 
 std::wstring GetFileExtension(const std::wstring& path) {
@@ -182,12 +312,12 @@ std::wstring ReadTextFile(const std::wstring& filePath) {
     return L"";
 }
 
-std::wstring BrowseForFile(HWND owner, const std::wstring& filter, const std::wstring& title) {
+std::wstring BrowseForFile(HWND owner, const wchar_t* filter, const std::wstring& title) {
     wchar_t szFile[MAX_PATH] = { 0 };
     OPENFILENAMEW ofn = { 0 };
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFilter = filter;
     ofn.lpstrFile = szFile;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrTitle = title.c_str();
@@ -702,16 +832,21 @@ bool SetClipboardTextSafe(HWND hwnd, const std::wstring& text) {
     }
 
     wchar_t* pDst = static_cast<wchar_t*>(GlobalLock(hGlobal));
+    bool ok = false;
     if (pDst) {
         wcscpy_s(pDst, text.length() + 1, text.c_str());
         GlobalUnlock(hGlobal);
-        SetClipboardData(CF_UNICODETEXT, hGlobal);
+        if (SetClipboardData(CF_UNICODETEXT, hGlobal) != NULL) {
+            ok = true;
+        } else {
+            GlobalFree(hGlobal);
+        }
     } else {
         GlobalFree(hGlobal);
     }
 
     CloseClipboard();
-    return true;
+    return ok;
 }
 
 std::vector<wchar_t> BuildChildEnvironmentBlock(const std::wstring& prependPath, const std::wstring& denoDir) {
@@ -962,11 +1097,16 @@ ResolvedComponent ResolveComponent(const std::wstring& appDir, const std::wstrin
         res.candidateCount = (int)candidates.size();
     }
 
-    // 2. Search in system PATH environment variable
-    wchar_t envPath[32768] = { 0 };
-    DWORD envLen = GetEnvironmentVariableW(L"PATH", envPath, 32768);
-    if (envLen > 0 && envLen < 32768) {
-        std::wstringstream ss(envPath);
+    // 2. Search in system PATH environment variable (heap-allocated to avoid large stack buffers)
+    DWORD envNeed = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    std::vector<wchar_t> envPathBuf;
+    DWORD envLen = 0;
+    if (envNeed > 0 && envNeed <= 65536) {
+        envPathBuf.resize(envNeed + 1, L'\0');
+        envLen = GetEnvironmentVariableW(L"PATH", envPathBuf.data(), (DWORD)envPathBuf.size());
+    }
+    if (envLen > 0 && envLen < envPathBuf.size()) {
+        std::wstringstream ss(envPathBuf.data());
         std::wstring dir;
         while (std::getline(ss, dir, L';')) {
             dir = Trim(dir);
@@ -985,9 +1125,9 @@ ResolvedComponent ResolveComponent(const std::wstring& appDir, const std::wstrin
     }
 
     // Fallback search strictly within system PATH directories (never leak arbitrary CWD when PATH is empty)
-    if (!res.inSystemPath && envLen > 0 && envLen < 32768) {
+    if (!res.inSystemPath && envLen > 0 && envLen < envPathBuf.size()) {
         wchar_t buf[MAX_PATH] = { 0 };
-        DWORD sLen = SearchPathW(envPath, exeName.c_str(), NULL, MAX_PATH, buf, NULL);
+        DWORD sLen = SearchPathW(envPathBuf.data(), exeName.c_str(), NULL, MAX_PATH, buf, NULL);
         if (sLen > 0 && sLen < MAX_PATH) {
             std::wstring sp(buf);
             if (FileExists(sp) && !PathsEqual(sp, res.programPath)) {

@@ -72,7 +72,7 @@ void ConfigManager::LoadConfig() {
     GetPrivateProfileStringW(L"Settings", L"AutonameValue", L"video1", buf, MAX_PATH, m_configPath.c_str());
     std::wstring autoVal = Utils::Trim(buf);
     autoVal = Utils::SanitizeFilename(autoVal);
-    if (autoVal.empty() || autoVal.length() > 50) {
+    if (autoVal.empty() || autoVal.length() > 150) {
         autoVal = L"video1";
     }
     m_config.autonameValue = autoVal;

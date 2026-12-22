@@ -50,8 +50,7 @@
 #define IDC_STATIC_SUMMARY      1037
 #define IDC_BTN_RETRY           1038
 
-// Component & Update IDs (defined in res/resource.h)
-#define WM_AVD_DEP_UPDATE       (WM_USER + 104)
+// Component & Update IDs and messages are defined in res/resource.h
 
 // Context Menu IDs
 #define IDM_CTX_PLAY            2001
@@ -76,6 +75,7 @@ static CardListView g_cardListView;
 static DepChecker g_depChecker;
 static ExternalHttpServer g_httpServer;
 static HANDLE g_hInstanceMutex = NULL;
+static bool g_pendingSelfRestart = false;
 
 // Control Handles
 static HWND g_hTooltip = NULL;
@@ -110,7 +110,7 @@ static HWND g_hStaticSummary = NULL;
 
 // Forward Declarations
 void CreateControls(HWND hWnd);
-void CheckMissingPrerequisites();
+void PerformSelfUpdateRestart();
 void HandleCtrlVPressed();
 void AddUrlsFromInput();
 ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRequest>& requests, bool interactiveWarnings);
@@ -158,8 +158,29 @@ static void UpdateControlTooltip(HWND hTooltip, HWND hCtrl, const wchar_t* text)
 
 // Subclass for URL Edit box (Enter key = Add)
 LRESULT CALLBACK EditUrlSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
-void CheckMissingPrerequisites();
 void CheckWindowsPathBugs();
+
+static void CleanupOldUpdatedExecutable(DWORD waitOldPid) {
+    if (waitOldPid != 0 && waitOldPid != GetCurrentProcessId()) {
+        HANDLE hOld = OpenProcess(SYNCHRONIZE, FALSE, waitOldPid);
+        if (hOld) {
+            WaitForSingleObject(hOld, 5000);
+            CloseHandle(hOld);
+        }
+    }
+    std::wstring currentExe = Utils::GetCurrentExePath();
+    if (currentExe.empty()) return;
+    std::wstring oldExe = currentExe + L".old";
+    if (!Utils::FileExists(oldExe)) return;
+
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        SetFileAttributesW(oldExe.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (DeleteFileW(oldExe.c_str()) || !Utils::FileExists(oldExe)) {
+            break;
+        }
+        Sleep(100);
+    }
+}
 
 static void GentleNotifyTaskbar(HWND hWnd) {
     if (!hWnd) return;
@@ -177,9 +198,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     const wchar_t CLASS_NAME[] = L"AVD_MainWindowClass";
 
-    // Parse command line arguments (supports avd:// protocol URIs, --url, and direct links)
+    // Parse command line arguments (supports avd:// protocol URIs, --url, --cleanup-old-exe, and direct links)
     std::vector<ExternalDownloadRequest> startupRequests;
     bool unregisterProtocol = false;
+    DWORD cleanupOldPid = 0;
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -187,11 +209,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             std::vector<std::wstring> rawArgs;
             for (int i = 1; i < argc; ++i) {
                 rawArgs.emplace_back(argv[i]);
+                if (_wcsicmp(argv[i], L"--cleanup-old-exe") == 0 && i + 1 < argc) {
+                    try {
+                        cleanupOldPid = (DWORD)std::stoul(argv[i + 1]);
+                    } catch (...) {
+                        cleanupOldPid = 0;
+                    }
+                }
             }
             LocalFree(argv);
             ExternalIPC::ParseExternalArgs(rawArgs, startupRequests, unregisterProtocol);
         }
     }
+
+    // Clean up backup AVD.exe.old left by an atomic self-update before proceeding
+    CleanupOldUpdatedExecutable(cleanupOldPid);
 
     if (unregisterProtocol) {
         ExternalIPC::UnregisterAvdProtocolInHKCU();
@@ -231,10 +263,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     // Register per-user avd:// URL protocol automatically in HKCU so Chrome/Windows launch links work immediately
     {
-        wchar_t exePathBuf[MAX_PATH] = { 0 };
-        DWORD exeLen = GetModuleFileNameW(NULL, exePathBuf, MAX_PATH);
-        if (exeLen > 0 && exeLen < MAX_PATH) {
-            ExternalIPC::RegisterAvdProtocolInHKCU(exePathBuf);
+        std::wstring exePath = Utils::GetCurrentExePath();
+        if (!exePath.empty()) {
+            ExternalIPC::RegisterAvdProtocolInHKCU(exePath);
         }
     }
 
@@ -300,22 +331,30 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_queueMgr.LoadInitialHistory(hist);
 
     g_cardListView.Refresh();
-    UpdateSummaryBar();
 
-    // Check prerequisites
-    CheckMissingPrerequisites();
-
-    // Check for Windows Path & Naming Bugs (MAX_PATH, reserved DOS names, trailing dots/spaces, encoding)
+    // Check for Windows Path & Naming Bugs (MAX_PATH, reserved DOS names, trailing dots/spaces)
     CheckWindowsPathBugs();
 
-    // Start background dependency & AVD release checker (AVD, yt-dlp, deno, ffmpeg)
-    // Only connect online if autoCheckUpdates is explicitly enabled (disabled by default for anti-MITM security)
+    // Initialize dependency & AVD release checker (AVD, yt-dlp, deno, ffmpeg)
     g_depChecker.Init(g_hMainWnd, WM_AVD_DEP_UPDATE, g_configMgr.GetAppDir());
-    if (g_configMgr.GetConfig().autoCheckUpdates && g_hBtnCheckUpdates) {
-        EnableWindow(g_hBtnCheckUpdates, FALSE);
-        SetWindowTextW(g_hBtnCheckUpdates, L"Checking...");
+
+    // First-run / missing components: NEVER scream with a scary error dialog!
+    // Automatically download & install any missing tools into AVD's own folder (never modifying system PATH).
+    std::wstring missingOnStart;
+    bool allDepsReady = Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missingOnStart);
+    g_queueMgr.SetComponentsReady(allDepsReady);
+
+    if (!allDepsReady) {
+        g_depChecker.AutoInstallMissingAsync(WM_AVD_AUTO_INSTALL_DONE);
+    } else {
+        // Only connect online if autoCheckUpdates is explicitly enabled (disabled by default for anti-MITM security)
+        if (g_configMgr.GetConfig().autoCheckUpdates && g_hBtnCheckUpdates) {
+            EnableWindow(g_hBtnCheckUpdates, FALSE);
+            SetWindowTextW(g_hBtnCheckUpdates, L"Checking...");
+        }
+        g_depChecker.StartCheckAsync(g_configMgr.GetConfig().autoCheckUpdates);
     }
-    g_depChecker.StartCheckAsync(g_configMgr.GetConfig().autoCheckUpdates);
+    UpdateSummaryBar();
 
     // Start local loopback HTTP bridge (127.0.0.1:45890) for zero-popup browser extension & external tool integration
     g_httpServer.Start(g_hMainWnd, &g_queueMgr, AVD_IPC_HTTP_PORT);
@@ -331,7 +370,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     HACCEL hAccel = LoadAccelerators(hInstance, MAKEINTRESOURCE(IDR_ACCELERATOR1));
 
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0)) {
+    BOOL bRet;
+    while ((bRet = GetMessageW(&msg, NULL, 0, 0)) > 0) {
         HWND hFocus = GetFocus();
         bool isEditBox = false;
         if (hFocus) {
@@ -356,27 +396,54 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     }
 
     g_httpServer.Stop();
+    g_depChecker.Stop();
+    g_queueMgr.Shutdown();
     CoUninitialize();
     if (g_hInstanceMutex) {
         CloseHandle(g_hInstanceMutex);
         g_hInstanceMutex = NULL;
     }
-    return (int)msg.wParam;
+    return (bRet == 0) ? (int)msg.wParam : 0;
 }
 
-void CheckMissingPrerequisites() {
-    std::wstring missing;
-    if (!Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing)) {
-        std::wstring msg = L"AVD Error: Missing Required Components!\n\n"
-                           L"The following required component(s) were not found in the program folder or system PATH:\n"
-                           + missing +
-                           L"\nAVD requires yt-dlp.exe, deno.exe, and ffmpeg.exe to function properly.\n"
-                           L"yt-dlp is the core downloader, Deno solves streaming protections, and FFmpeg muxes HD video/audio streams and converts media.\n\n"
-                           L"Please place the missing executable(s) into the application folder next to AVD.exe or install them to your system PATH.\n\n"
-                           L"Application Folder:\n" + g_configMgr.GetAppDir();
+void PerformSelfUpdateRestart() {
+    if (Dialogs::g_hActiveDepDlg && IsWindow(Dialogs::g_hActiveDepDlg)) {
+        DestroyWindow(Dialogs::g_hActiveDepDlg);
+    }
 
-        MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Required Files Missing", MB_ICONERROR | MB_OK);
-        EnableWindow(g_hBtnAddQueue, FALSE);
+    g_configMgr.SaveConfig();
+    SyncHistoryFile();
+
+    // Release port 45890, single-instance mutex, and background workers BEFORE starting the new AVD.exe
+    g_httpServer.Stop();
+    g_depChecker.Stop();
+    g_queueMgr.Shutdown();
+    if (g_hInstanceMutex) {
+        CloseHandle(g_hInstanceMutex);
+        g_hInstanceMutex = NULL;
+    }
+
+    std::wstring exePath = Utils::GetCurrentExePath();
+    std::wstring cmd = L"\"" + exePath + L"\" --cleanup-old-exe " + std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    if (CreateProcessW(exePath.c_str(), cmdBuf.data(), NULL, NULL, FALSE, 0, NULL, g_configMgr.GetAppDir().c_str(), &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        g_pendingSelfRestart = true;
+        if (g_hMainWnd && IsWindow(g_hMainWnd)) {
+            DestroyWindow(g_hMainWnd);
+        }
+    } else {
+        DWORD err = GetLastError();
+        // Restore mutex and HTTP server if relaunch failed
+        g_hInstanceMutex = CreateMutexW(NULL, FALSE, L"Local\\AVD_SingleInstance_Mutex");
+        g_httpServer.Start(g_hMainWnd, &g_queueMgr, AVD_IPC_HTTP_PORT);
+        std::wstring msg = L"AVD was updated on disk, but could not relaunch automatically (error " + std::to_wstring(err) + L").\nPlease close and reopen AVD manually.";
+        MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Restart Required", MB_ICONWARNING);
     }
 }
 
@@ -735,10 +802,18 @@ void UpdateListViewRow(int itemId) {
 }
 
 void UpdateSummaryBar() {
+    if (!g_hStaticSummary) return;
+    std::wstring installSummary = g_depChecker.GetActiveInstallSummary();
+    if (!installSummary.empty()) {
+        SetWindowTextW(g_hStaticSummary, installSummary.c_str());
+        return;
+    }
     int active = 0, queued = 0, completed = 0;
     g_queueMgr.GetCounts(active, queued, completed);
-    wchar_t buf[160];
-    if (g_queueMgr.IsPaused()) {
+    wchar_t buf[180];
+    if (!g_queueMgr.AreComponentsReady()) {
+        swprintf_s(buf, L"⬇ Setting up components   |   Queued: %d   |   Completed: %d", queued, completed);
+    } else if (g_queueMgr.IsPaused()) {
         swprintf_s(buf, L"⏸ Queue Paused   |   Active: %d   |   Queued: %d   |   Completed: %d", active, queued, completed);
     } else {
         swprintf_s(buf, L"Queue: Running   |   Active: %d   |   Queued: %d   |   Completed: %d", active, queued, completed);
@@ -747,18 +822,18 @@ void UpdateSummaryBar() {
 }
 
 void SyncHistoryFile() {
-    auto all = g_queueMgr.GetAllItems();
+    auto all = g_queueMgr.GetAllItemSnapshots();
     std::vector<HistoryItem> histList;
     for (const auto& item : all) {
-        if (item->status == ItemStatus::Completed || (item->status == ItemStatus::Failed && item->statusText == L"Missing")) {
+        if (item.status == ItemStatus::Completed || (item.status == ItemStatus::Failed && item.statusText == L"Missing")) {
             HistoryItem h;
-            h.date = item->dateAdded;
-            h.filename = item->finalFilename.empty() ? item->displayTitle : item->finalFilename;
-            h.format = item->formatStr;
-            h.status = item->statusText;
-            h.url = item->url;
-            h.fullPath = item->fullPath;
-            h.sizeStr = item->sizeStr;
+            h.date = item.dateAdded;
+            h.filename = item.finalFilename.empty() ? item.displayTitle : item.finalFilename;
+            h.format = item.formatStr;
+            h.status = item.statusText;
+            h.url = item.url;
+            h.fullPath = item.fullPath;
+            h.sizeStr = item.sizeStr;
             histList.push_back(h);
         }
     }
@@ -773,17 +848,30 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
         return result;
     }
 
-    // Safety check: verify yt-dlp.exe, deno.exe, and ffmpeg.exe exist before creating downloads
+    // Check required tools: if currently auto-installing, accept links smoothly into queue so they start automatically!
     std::wstring missing;
     if (!Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing)) {
-        result.missingPrereqs = true;
-        result.errorMessage = missing;
-        if (interactiveWarnings) {
-            std::wstring msg = L"Cannot start download. Required files missing:\n" + missing +
-                               L"\nPlease place them into the AVD folder or install them to your system PATH.";
-            MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Required Files Missing", MB_ICONERROR);
+        if (g_depChecker.IsAutoInstalling() || g_depChecker.IsUpdating()) {
+            g_queueMgr.SetComponentsReady(false);
+        } else if (interactiveWarnings) {
+            std::wstring msg = L"Some required components are not installed yet:\n" + missing +
+                               L"\nDownload and install them automatically into AVD's folder now?\n"
+                               L"(Your global system PATH will not be modified, and your download will start automatically once ready.)";
+            if (MessageBoxW(g_hMainWnd, msg.c_str(), L"AVD - Install Missing Components", MB_ICONINFORMATION | MB_YESNO) == IDYES) {
+                g_queueMgr.SetComponentsReady(false);
+                g_depChecker.AutoInstallMissingAsync(WM_AVD_AUTO_INSTALL_DONE);
+            } else {
+                result.missingPrereqs = true;
+                result.errorMessage = missing;
+                return result;
+            }
+        } else {
+            // Non-interactive (browser extension / CLI): kick off automatic install and hold queue until ready!
+            g_queueMgr.SetComponentsReady(false);
+            g_depChecker.AutoInstallMissingAsync(WM_AVD_AUTO_INSTALL_DONE);
         }
-        return result;
+    } else {
+        g_queueMgr.SetComponentsReady(true);
     }
 
     // Read Save Folder (case-insensitive & default toggle aware)
@@ -835,9 +923,11 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
         }
 
         // 2. Check if already downloaded on disk
-        auto existing = g_queueMgr.FindExistingItemByUrl(url);
-        if (existing) {
-            if (!existing->fullPath.empty() && Utils::FileExists(existing->fullPath)) {
+        auto existingPtr = g_queueMgr.FindExistingItemByUrl(url);
+        if (existingPtr) {
+            QueueItemSnapshot existing;
+            if (g_queueMgr.GetItemSnapshot(existingPtr->id, existing) &&
+                !existing.fullPath.empty() && Utils::FileExists(existing.fullPath)) {
                 std::wstring desiredName;
                 if (autonaming) {
                     desiredName = Utils::SanitizeFilename(autonameVal);
@@ -846,14 +936,18 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
                     desiredName = Utils::SanitizeFilename(req.title);
                 }
 
+                std::wstring updatedFullPath;
+                std::wstring updatedFinalName;
+                std::wstring updatedDisplayTitle;
+
                 if (!desiredName.empty()) {
-                    std::wstring ext = Utils::GetFileExtension(existing->fullPath);
+                    std::wstring ext = Utils::GetFileExtension(existing.fullPath);
                     if (ext.empty()) {
-                        std::wstring fallbackExt = Utils::GetFileExtension(existing->finalFilename);
+                        std::wstring fallbackExt = Utils::GetFileExtension(existing.finalFilename);
                         if (!fallbackExt.empty() && Utils::IsKnownMediaExtension(fallbackExt)) {
                             ext = fallbackExt;
                         } else {
-                            ext = (existing->formatCode == 2) ? L".mp3" : L".mp4";
+                            ext = (existing.formatCode == 2) ? L".mp3" : L".mp4";
                         }
                     }
 
@@ -865,38 +959,34 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
 
                     std::wstring newStem = baseStem;
                     std::wstring newFinalName = newStem + ext;
-                    std::wstring newFullPath = existing->saveDirectory + L"\\" + newFinalName;
+                    std::wstring newFullPath = existing.saveDirectory + L"\\" + newFinalName;
 
                     int dupIndex = 1;
                     while (GetFileAttributesW(newFullPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                           _wcsicmp(newFullPath.c_str(), existing->fullPath.c_str()) != 0) {
+                           _wcsicmp(newFullPath.c_str(), existing.fullPath.c_str()) != 0) {
                         newStem = baseStem + L" (" + std::to_wstring(dupIndex++) + L")";
                         newFinalName = newStem + ext;
-                        newFullPath = existing->saveDirectory + L"\\" + newFinalName;
+                        newFullPath = existing.saveDirectory + L"\\" + newFinalName;
                     }
 
-                    if (_wcsicmp(newFullPath.c_str(), existing->fullPath.c_str()) != 0) {
-                        if (MoveFileExW(existing->fullPath.c_str(), newFullPath.c_str(), MOVEFILE_COPY_ALLOWED)) {
-                            existing->fullPath = newFullPath;
-                            existing->finalFilename = newFinalName;
-                            existing->displayTitle = newStem;
+                    if (_wcsicmp(newFullPath.c_str(), existing.fullPath.c_str()) != 0) {
+                        if (MoveFileExW(existing.fullPath.c_str(), newFullPath.c_str(), MOVEFILE_COPY_ALLOWED)) {
+                            updatedFullPath = newFullPath;
+                            updatedFinalName = newFinalName;
+                            updatedDisplayTitle = newStem;
                         }
                     } else {
-                        existing->displayTitle = newStem;
+                        updatedDisplayTitle = newStem;
                     }
                 }
 
-                existing->status = ItemStatus::Completed;
-                existing->statusText = L"Completed";
-                existing->speedEtaStr = L"Done";
-                existing->progress = 100.0f;
-                existing->dateAdded = Utils::GetCurrentDateTimeString();
+                g_queueMgr.UpdateCompletedItemAfterRename(existing.id, updatedFullPath, updatedFinalName, updatedDisplayTitle, Utils::GetCurrentDateTimeString());
 
-                UpdateListViewRow(existing->id);
+                UpdateListViewRow(existing.id);
                 result.duplicateCount++;
                 continue;
             } else {
-                int deadId = existing->id;
+                int deadId = existingPtr->id;
                 g_queueMgr.DeleteItem(deadId, false);
                 SyncHistoryFile();
             }
@@ -934,9 +1024,13 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
 }
 
 void AddUrlsFromInput() {
-    wchar_t urlBuf[65536] = { 0 };
-    GetWindowTextW(g_hEditUrl, urlBuf, 65536);
-    std::wstring text = Utils::Trim(urlBuf);
+    int textLen = GetWindowTextLengthW(g_hEditUrl);
+    if (textLen > 2000000) textLen = 2000000;
+    std::vector<wchar_t> urlBuf((size_t)textLen + 2, L'\0');
+    if (textLen > 0) {
+        GetWindowTextW(g_hEditUrl, urlBuf.data(), textLen + 1);
+    }
+    std::wstring text = Utils::Trim(urlBuf.data());
 
     if (text.empty()) {
         SetWindowTextW(g_hStaticSummary, L"Please enter or paste a video link.");
@@ -1004,21 +1098,17 @@ void HandleCtrlVPressed() {
 void OnPlayItem(int itemId) {
     if (itemId < 0) return;
 
-    auto item = g_queueMgr.GetItemById(itemId);
-    if (!item) return;
+    QueueItemSnapshot item;
+    if (!g_queueMgr.GetItemSnapshot(itemId, item)) return;
 
-    if (item->status == ItemStatus::Downloading || item->status == ItemStatus::Queued) {
+    if (item.status == ItemStatus::Downloading || item.status == ItemStatus::Queued) {
         MessageBoxW(g_hMainWnd, L"This file is still downloading or queued.\nPlease wait until it finishes.", L"AVD", MB_ICONINFORMATION);
         return;
     }
 
     // Check if file actually exists on disk before attempting to play
-    if (item->fullPath.empty() || !Utils::FileExists(item->fullPath)) {
-        item->status = ItemStatus::Failed;
-        item->statusText = L"Missing";
-        item->speedEtaStr = L"File Missing";
-        item->progress = 0.0f;
-        item->errorReason = L"File not found on disk";
+    if (item.fullPath.empty() || !Utils::FileExists(item.fullPath)) {
+        g_queueMgr.MarkItemMissing(itemId);
         g_cardListView.RefreshItem(itemId);
         UpdateSummaryBar();
         SyncHistoryFile();
@@ -1027,7 +1117,7 @@ void OnPlayItem(int itemId) {
     }
 
     // Opens the file with the default media player (e.g. MPC-HC, VLC)
-    ShellExecuteW(g_hMainWnd, L"open", item->fullPath.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    ShellExecuteW(g_hMainWnd, L"open", item.fullPath.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
 void OnCancelItem(int itemId) {
@@ -1057,19 +1147,15 @@ void OnInfoItem(int itemId) {
 
 void OnOpenFolder(int itemId) {
     if (itemId >= 0) {
-        auto item = g_queueMgr.GetItemById(itemId);
-        if (item) {
-            if (item->status == ItemStatus::Completed) {
-                if (!item->fullPath.empty() && Utils::FileExists(item->fullPath)) {
-                    std::wstring param = L"/select,\"" + item->fullPath + L"\"";
+        QueueItemSnapshot item;
+        if (g_queueMgr.GetItemSnapshot(itemId, item)) {
+            if (item.status == ItemStatus::Completed) {
+                if (!item.fullPath.empty() && Utils::FileExists(item.fullPath)) {
+                    std::wstring param = L"/select,\"" + item.fullPath + L"\"";
                     ShellExecuteW(g_hMainWnd, L"open", L"explorer.exe", param.c_str(), NULL, SW_SHOWNORMAL);
                     return;
                 } else {
-                    item->status = ItemStatus::Failed;
-                    item->statusText = L"Missing";
-                    item->speedEtaStr = L"File Missing";
-                    item->progress = 0.0f;
-                    item->errorReason = L"File not found on disk";
+                    g_queueMgr.MarkItemMissing(itemId);
                     g_cardListView.RefreshItem(itemId);
                     UpdateSummaryBar();
                     SyncHistoryFile();
@@ -1085,10 +1171,10 @@ void OnOpenFolder(int itemId) {
 void OnDeleteItem(int itemId) {
     if (itemId < 0) return;
 
-    auto item = g_queueMgr.GetItemById(itemId);
-    if (!item) return;
+    QueueItemSnapshot item;
+    if (!g_queueMgr.GetItemSnapshot(itemId, item)) return;
 
-    bool fileExistsOnDisk = (item->status == ItemStatus::Completed && !item->fullPath.empty() && Utils::FileExists(item->fullPath));
+    bool fileExistsOnDisk = (item.status == ItemStatus::Completed && !item.fullPath.empty() && Utils::FileExists(item.fullPath));
     bool deleteFromDisk = false;
 
     if (fileExistsOnDisk) {
@@ -1165,6 +1251,12 @@ void DrawDepBadge(DRAWITEMSTRUCT* pDIS) {
             dotColor = RGB(239, 68, 68);     // Red #ef4444
             dotBorder = RGB(220, 38, 38);    // #dc2626
             textColor = RGB(185, 28, 28);
+            break;
+
+        case DepState::Updating:
+            dotColor = RGB(59, 130, 246);    // Blue #3b82f6
+            dotBorder = RGB(37, 99, 235);    // #2563eb
+            textColor = RGB(29, 78, 216);
             break;
 
         case DepState::Checking:
@@ -1251,7 +1343,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_ACTIVATE: {
-            if (LOWORD(wParam) != WA_INACTIVE) {
+            if (LOWORD(wParam) != WA_INACTIVE && HIWORD(wParam) == 0) {
                 g_queueMgr.ValidateExistingFiles();
                 g_cardListView.Refresh();
             }
@@ -1323,8 +1415,8 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
 
                 case IDC_BTN_IMPORT_TXT: {
-                    std::wstring filter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
-                    std::wstring path = Utils::BrowseForFile(hWnd, filter, L"Select Text File with Video Links");
+                    static const wchar_t kTxtFilter[] = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+                    std::wstring path = Utils::BrowseForFile(hWnd, kTxtFilter, L"Select Text File with Video Links");
                     if (!path.empty() && Utils::FileExists(path)) {
                         std::wstring fileContent = Utils::ReadTextFile(path);
                         if (!fileContent.empty()) {
@@ -1556,9 +1648,9 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDM_CTX_COPY_URL: {
                     int itemId = (int)lParam;
                     if (itemId >= 0) {
-                        auto item = g_queueMgr.GetItemById(itemId);
-                        if (item) {
-                            Utils::SetClipboardTextSafe(hWnd, item->url);
+                        QueueItemSnapshot item;
+                        if (g_queueMgr.GetItemSnapshot(itemId, item)) {
+                            Utils::SetClipboardTextSafe(hWnd, item.url);
                         }
                     }
                     break;
@@ -1591,8 +1683,72 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 EnableWindow(g_hBtnCheckUpdates, TRUE);
                 SetWindowTextW(g_hBtnCheckUpdates, L"🔄 Check Updates");
             }
+            std::wstring missing;
+            if (Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing)) {
+                if (!g_queueMgr.AreComponentsReady()) {
+                    g_queueMgr.SetComponentsReady(true);
+                    g_cardListView.Refresh();
+                }
+            }
+            UpdateSummaryBar();
             if (Dialogs::g_hActiveDepDlg && IsWindow(Dialogs::g_hActiveDepDlg)) {
                 PostMessageW(Dialogs::g_hActiveDepDlg, WM_AVD_DEP_UPDATE, wParam, lParam);
+            }
+            return 0;
+        }
+
+        case WM_AVD_COMP_OP_DONE: {
+            int ctlId = (int)wParam;
+            LPARAM resCode = lParam;
+
+            if (g_hBtnDepAvd) InvalidateRect(g_hBtnDepAvd, NULL, TRUE);
+            if (g_hBtnDepYtDlp) InvalidateRect(g_hBtnDepYtDlp, NULL, TRUE);
+            if (g_hBtnDepDeno) InvalidateRect(g_hBtnDepDeno, NULL, TRUE);
+            if (g_hBtnDepFFmpeg) InvalidateRect(g_hBtnDepFFmpeg, NULL, TRUE);
+            UpdateDepTooltips();
+
+            std::wstring missing;
+            if (Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing)) {
+                g_queueMgr.SetComponentsReady(true);
+                g_cardListView.Refresh();
+            }
+            UpdateSummaryBar();
+
+            if (ctlId == IDC_BTN_DEP_AVD && resCode == 2) {
+                PerformSelfUpdateRestart();
+                return 0;
+            }
+
+            if (Dialogs::g_hActiveDepDlg && IsWindow(Dialogs::g_hActiveDepDlg)) {
+                PostMessageW(Dialogs::g_hActiveDepDlg, WM_AVD_COMP_OP_DONE, wParam, lParam);
+            } else if (resCode == 0) {
+                std::wstring errMsg = g_depChecker.GetLastOpMessage(ctlId);
+                if (!errMsg.empty()) {
+                    MessageBoxW(hWnd, errMsg.c_str(), L"AVD - Update Failed", MB_ICONWARNING);
+                }
+            }
+            return 0;
+        }
+
+        case WM_AVD_AUTO_INSTALL_DONE: {
+            if (g_hBtnDepAvd) InvalidateRect(g_hBtnDepAvd, NULL, TRUE);
+            if (g_hBtnDepYtDlp) InvalidateRect(g_hBtnDepYtDlp, NULL, TRUE);
+            if (g_hBtnDepDeno) InvalidateRect(g_hBtnDepDeno, NULL, TRUE);
+            if (g_hBtnDepFFmpeg) InvalidateRect(g_hBtnDepFFmpeg, NULL, TRUE);
+            UpdateDepTooltips();
+
+            std::wstring missing;
+            bool ready = Utils::CheckPrerequisites(g_configMgr.GetAppDir(), missing);
+            g_queueMgr.SetComponentsReady(ready);
+            g_cardListView.Refresh();
+            UpdateSummaryBar();
+
+            if (Dialogs::g_hActiveDepDlg && IsWindow(Dialogs::g_hActiveDepDlg)) {
+                PostMessageW(Dialogs::g_hActiveDepDlg, WM_AVD_DEP_UPDATE, 2, 0);
+            }
+
+            if (ready && g_configMgr.GetConfig().autoCheckUpdates) {
+                g_depChecker.StartCheckAsync(true);
             }
             return 0;
         }
@@ -1637,13 +1793,14 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             auto task = g_httpServer.TakePendingTask((uint64_t)wParam);
             if (task) {
                 ExternalQueueResult res = EnqueueDownloadRequests(task->requests, false);
+                bool shouldNotify = (res.queuedCount > 0);
                 {
                     std::lock_guard<std::mutex> lock(task->mutex);
                     task->result = std::move(res);
                     task->completed = true;
                 }
                 task->cv.notify_one();
-                if (task->result.queuedCount > 0) {
+                if (shouldNotify) {
                     GentleNotifyTaskbar(hWnd);
                 }
             }
@@ -1651,11 +1808,17 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_CLOSE: {
-            int active = 0, queued = 0, completed = 0;
-            g_queueMgr.GetCounts(active, queued, completed);
-            if (active > 0) {
-                if (MessageBoxW(hWnd, L"Downloads are currently active. Do you really want to exit?", L"AVD Exit", MB_YESNO | MB_ICONQUESTION) != IDYES) {
-                    return 0;
+            if (!g_pendingSelfRestart) {
+                int active = 0, queued = 0, completed = 0;
+                g_queueMgr.GetCounts(active, queued, completed);
+                if (active > 0) {
+                    if (MessageBoxW(hWnd, L"Downloads are currently active. Do you really want to exit?", L"AVD Exit", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                        return 0;
+                    }
+                } else if (g_depChecker.IsUpdating()) {
+                    if (MessageBoxW(hWnd, L"Components are currently being installed or updated. Do you really want to cancel and exit?", L"AVD Exit", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                        return 0;
+                    }
                 }
             }
             g_configMgr.SaveConfig();
@@ -1666,10 +1829,15 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY: {
             g_httpServer.Stop();
-            RemoveWindowSubclass(g_hEditUrl, EditUrlSubclassProc, 1);
-            if (g_hFontNormal) DeleteObject(g_hFontNormal);
-            if (g_hFontBold) DeleteObject(g_hFontBold);
-            if (g_hFontMonospace) DeleteObject(g_hFontMonospace);
+            g_depChecker.Stop();
+            g_queueMgr.Shutdown();
+            if (g_hEditUrl) {
+                RemoveWindowSubclass(g_hEditUrl, EditUrlSubclassProc, 1);
+            }
+            if (g_hFontNormal) { DeleteObject(g_hFontNormal); g_hFontNormal = NULL; }
+            if (g_hFontBold) { DeleteObject(g_hFontBold); g_hFontBold = NULL; }
+            if (g_hFontMonospace) { DeleteObject(g_hFontMonospace); g_hFontMonospace = NULL; }
+            g_hMainWnd = NULL;
             PostQuitMessage(0);
             return 0;
         }

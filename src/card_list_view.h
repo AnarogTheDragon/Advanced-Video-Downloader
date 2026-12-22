@@ -67,7 +67,7 @@ private:
 
     // Hit-testing & Layout
     int GetItemIndexAt(int y);
-    CardButtonRects ComputeButtonRects(const RECT& rcCard, const QueueItem& item) const;
+    CardButtonRects ComputeButtonRects(const RECT& rcCard, const QueueItemSnapshot& item) const;
     CardButtonType GetButtonAt(int itemIndex, int x, int y, RECT* outBtnRect = nullptr);
 
     HWND m_hWnd = NULL;
@@ -86,7 +86,7 @@ private:
     CardButtonType m_hoverBtnType = CardButtonType::None;
     int m_pressedItemIdx = -1;
     CardButtonType m_pressedBtnType = CardButtonType::None;
-    int m_copiedItemIdx = -1;
+    int m_copiedItemId = -1;
     DWORD m_copiedTime = 0;
     bool m_trackingMouse = false;
 

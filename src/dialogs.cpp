@@ -8,6 +8,37 @@ namespace Dialogs {
 
 HWND g_hActiveDepDlg = NULL;
 
+static void ComputeClampedDialogPos(HWND hParentWnd, int winW, int winH, int& outX, int& outY) {
+    RECT rcMain = { 0 };
+    GetWindowRect(hParentWnd, &rcMain);
+    outX = rcMain.left + ((rcMain.right - rcMain.left) - winW) / 2;
+    outY = rcMain.top + ((rcMain.bottom - rcMain.top) - winH) / 2;
+
+    HMONITOR hMon = MonitorFromWindow(hParentWnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        if (outX + winW > mi.rcWork.right) outX = mi.rcWork.right - winW;
+        if (outY + winH > mi.rcWork.bottom) outY = mi.rcWork.bottom - winH;
+        if (outX < mi.rcWork.left) outX = mi.rcWork.left;
+        if (outY < mi.rcWork.top) outY = mi.rcWork.top;
+    }
+}
+
+static void RunModalLoop(HWND hDlg) {
+    MSG msg;
+    BOOL bRet;
+    while (IsWindow(hDlg) && (bRet = GetMessageW(&msg, NULL, 0, 0)) != 0) {
+        if (bRet == -1) break;
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (bRet == 0) {
+        PostQuitMessage((int)msg.wParam);
+    }
+}
+
 // ============================================================================
 // 1. RENAME DIALOG
 // ============================================================================
@@ -110,30 +141,26 @@ static LRESULT CALLBACK RenameDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wPara
 bool ShowRenameDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManager& queueMgr, HFONT hFontNormal) {
     if (itemId < 0) return false;
 
-    auto item = queueMgr.GetItemById(itemId);
-    if (!item) return false;
+    QueueItemSnapshot item;
+    if (!queueMgr.GetItemSnapshot(itemId, item)) return false;
 
-    if (item->status == ItemStatus::Downloading) {
+    if (item.status == ItemStatus::Downloading) {
         MessageBoxW(hParentWnd, L"Cannot rename a file while it is currently downloading.", L"AVD - Rename", MB_ICONWARNING);
         return false;
     }
 
-    if (item->status == ItemStatus::Completed) {
-        if (item->fullPath.empty() || !Utils::FileExists(item->fullPath)) {
-            item->status = ItemStatus::Failed;
-            item->statusText = L"Missing";
-            item->speedEtaStr = L"File Missing";
-            item->progress = 0.0f;
-            item->errorReason = L"File not found on disk";
+    if (item.status == ItemStatus::Completed) {
+        if (item.fullPath.empty() || !Utils::FileExists(item.fullPath)) {
+            queueMgr.MarkItemMissing(itemId);
             MessageBoxW(hParentWnd, L"Cannot rename: the file was moved, renamed, or deleted outside AVD.\nStatus has been set to Missing.", L"AVD - File Missing", MB_ICONWARNING);
             return false;
         }
     }
 
-    std::wstring currentName = item->displayTitle;
+    std::wstring currentName = item.displayTitle;
     std::wstring ext = L"";
-    if (item->status == ItemStatus::Completed && !item->fullPath.empty()) {
-        ext = Utils::GetFileExtension(item->fullPath);
+    if (item.status == ItemStatus::Completed && !item.fullPath.empty()) {
+        ext = Utils::GetFileExtension(item.fullPath);
     } else {
         std::wstring candExt = Utils::GetFileExtension(currentName);
         if (Utils::IsKnownMediaExtension(candExt)) {
@@ -157,10 +184,8 @@ bool ShowRenameDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueMan
     int winW = rcDlg.right - rcDlg.left;
     int winH = rcDlg.bottom - rcDlg.top;
 
-    RECT rcMain;
-    GetWindowRect(hParentWnd, &rcMain);
-    int px = rcMain.left + ((rcMain.right - rcMain.left) - winW) / 2;
-    int py = rcMain.top + ((rcMain.bottom - rcMain.top) - winH) / 2;
+    int px = 0, py = 0;
+    ComputeClampedDialogPos(hParentWnd, winW, winH, px, py);
 
     HWND hPromptWnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
@@ -218,13 +243,7 @@ bool ShowRenameDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueMan
     SetFocus(hEdit);
     SendMessageW(hEdit, EM_SETSEL, 0, -1);
 
-    MSG msg;
-    while (IsWindow(hPromptWnd) && GetMessageW(&msg, NULL, 0, 0)) {
-        if (!IsDialogMessageW(hPromptWnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(hPromptWnd);
 
     EnableWindow(hParentWnd, TRUE);
     SetForegroundWindow(hParentWnd);
@@ -303,8 +322,8 @@ static LRESULT CALLBACK InfoDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam,
 
 void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManager& queueMgr, DepChecker& depChecker, HFONT hFontNormal, HFONT hFontBold, HFONT hFontMonospace) {
     if (itemId < 0) return;
-    auto item = queueMgr.GetItemById(itemId);
-    if (!item) return;
+    QueueItemSnapshot item;
+    if (!queueMgr.GetItemSnapshot(itemId, item)) return;
 
     int clientW = 740;
     int clientH = 560;
@@ -314,10 +333,8 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     int winW = rcDlg.right - rcDlg.left;
     int winH = rcDlg.bottom - rcDlg.top;
 
-    RECT rcMain;
-    GetWindowRect(hParentWnd, &rcMain);
-    int px = rcMain.left + ((rcMain.right - rcMain.left) - winW) / 2;
-    int py = rcMain.top + ((rcMain.bottom - rcMain.top) - winH) / 2;
+    int px = 0, py = 0;
+    ComputeClampedDialogPos(hParentWnd, winW, winH, px, py);
 
     HWND hInfoWnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
@@ -334,7 +351,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
                                      18, 14, 55, 18, hInfoWnd, NULL, hInstance, NULL);
     SendMessageW(hLblTitle, WM_SETFONT, (WPARAM)hFontBold, TRUE);
 
-    HWND hEditTitle = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", item->displayTitle.c_str(),
+    HWND hEditTitle = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", item.displayTitle.c_str(),
                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP,
                                       75, 12, clientW - 95, 23, hInfoWnd, NULL, hInstance, NULL);
     SendMessageW(hEditTitle, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
@@ -345,7 +362,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
                                    18, 42, 55, 18, hInfoWnd, NULL, hInstance, NULL);
     SendMessageW(hLblUrl, WM_SETFONT, (WPARAM)hFontBold, TRUE);
 
-    HWND hEditUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", item->url.c_str(),
+    HWND hEditUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", item.url.c_str(),
                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP,
                                     75, 40, clientW - 200, 23, hInfoWnd, NULL, hInstance, NULL);
     SendMessageW(hEditUrl, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
@@ -356,10 +373,10 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     SendMessageW(hBtnCopyUrl, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
     // Row 3: Metadata
-    std::wstring metaText = L"Status: " + item->statusText
-                          + L"   |   Format: " + item->formatStr
-                          + L"   |   Size: " + item->sizeStr
-                          + L"   |   Added: " + item->dateAdded;
+    std::wstring metaText = L"Status: " + item.statusText
+                          + L"   |   Format: " + item.formatStr
+                          + L"   |   Size: " + item.sizeStr
+                          + L"   |   Added: " + item.dateAdded;
 
     HWND hMeta = CreateWindowExW(0, L"STATIC", metaText.c_str(),
                                  WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
@@ -372,7 +389,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
                                     18, 96, 65, 18, hInfoWnd, NULL, hInstance, NULL);
     SendMessageW(hLblPath, WM_SETFONT, (WPARAM)hFontBold, TRUE);
 
-    std::wstring savePath = item->fullPath.empty() ? L"(Download in progress / not finished)" : item->fullPath;
+    std::wstring savePath = item.fullPath.empty() ? L"(Download in progress / not finished)" : item.fullPath;
     HWND hEditPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", savePath.c_str(),
                                      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP,
                                      85, 94, clientW - 105, 23, hInfoWnd, NULL, hInstance, NULL);
@@ -385,7 +402,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     SendMessageW(hStaticLogLbl, WM_SETFONT, (WPARAM)hFontBold, TRUE);
 
     // Multiline Log Box
-    std::wstring logText = item->logOutput;
+    std::wstring logText = item.logOutput;
     if (logText.empty()) {
         logText = L"No detailed log output recorded yet.\r\n";
     }
@@ -422,11 +439,11 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
 
     std::wstring debugReport = L"### AVD Diagnostic & Bug Report\n\n";
     debugReport += L"- **AVD Version**: " AVD_VERSION_WSTR L" (Windows Native x64)\n";
-    debugReport += L"- **Target URL**: `" + item->url + L"`\n";
-    debugReport += L"- **Title**: " + item->displayTitle + L"\n";
-    debugReport += L"- **Status**: " + item->statusText + L" (" + item->speedEtaStr + L")\n";
-    debugReport += L"- **Format Code**: " + std::to_wstring(item->formatCode) + L" (" + item->formatStr + L")\n";
-    debugReport += L"- **Save Path**: `" + (item->fullPath.empty() ? L"(In progress)" : item->fullPath) + L"`\n";
+    debugReport += L"- **Target URL**: `" + item.url + L"`\n";
+    debugReport += L"- **Title**: " + item.displayTitle + L"\n";
+    debugReport += L"- **Status**: " + item.statusText + L" (" + item.speedEtaStr + L")\n";
+    debugReport += L"- **Format Code**: " + std::to_wstring(item.formatCode) + L" (" + item.formatStr + L")\n";
+    debugReport += L"- **Save Path**: `" + (item.fullPath.empty() ? L"(In progress)" : item.fullPath) + L"`\n";
     debugReport += L"- **yt-dlp**: " + (ytdlp.localVersion.empty() ? L"MISSING" : (ytdlp.localVersion + L" (" + ytdlp.localPath + L")")) + L"\n";
     debugReport += L"- **Deno**: " + (deno.localVersion.empty() ? L"MISSING" : (deno.localVersion + L" (" + deno.localPath + L")")) + L"\n";
     debugReport += L"- **FFmpeg**: " + (ffmpeg.localVersion.empty() ? L"MISSING" : (ffmpeg.localVersion + L" (" + ffmpeg.localPath + L")")) + L"\n";
@@ -434,13 +451,15 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     if (!ytdlp.lastCheckError.empty()) debugReport += L"- **yt-dlp Check Status**: ⚠ " + ytdlp.lastCheckError + L"\n";
     if (!deno.lastCheckError.empty()) debugReport += L"- **Deno Check Status**: ⚠ " + deno.lastCheckError + L"\n";
     if (!ffmpeg.lastCheckError.empty()) debugReport += L"- **FFmpeg Check Status**: ⚠ " + ffmpeg.lastCheckError + L"\n";
+    if (!avd.lastUpdateError.empty()) debugReport += L"- **AVD Update Error**: ⚠ " + avd.lastUpdateError + L"\n";
     if (!ytdlp.lastUpdateError.empty()) debugReport += L"- **yt-dlp Update Error**: ⚠ " + ytdlp.lastUpdateError + L"\n";
     if (!deno.lastUpdateError.empty()) debugReport += L"- **Deno Update Error**: ⚠ " + deno.lastUpdateError + L"\n";
-    if (!item->errorReason.empty()) {
-        debugReport += L"- **Failure Reason**: " + item->errorReason + L"\n";
+    if (!ffmpeg.lastUpdateError.empty()) debugReport += L"- **FFmpeg Update Error**: ⚠ " + ffmpeg.lastUpdateError + L"\n";
+    if (!item.errorReason.empty()) {
+        debugReport += L"- **Failure Reason**: " + item.errorReason + L"\n";
     }
 
-    Utils::AppEnvironmentHealth health = Utils::ValidateAppEnvironment(item->fullPath.empty() ? L"" : Utils::GetParentDir(item->fullPath));
+    Utils::AppEnvironmentHealth health = Utils::ValidateAppEnvironment(item.fullPath.empty() ? L"" : Utils::GetParentDir(item.fullPath));
     debugReport += L"\n#### Environment & Windows Path Health:\n";
     if (!health.HasErrors() && !health.HasWarnings()) {
         debugReport += L"- Status: All paths healthy (No MAX_PATH, DOS reserved names, trailing spaces/periods, or encoding issues)\n";
@@ -454,10 +473,10 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     }
 
     debugReport += L"\n#### Activity Log:\n```text\n";
-    if (item->logOutput.size() > 4096) {
-        debugReport += item->logOutput.substr(item->logOutput.size() - 4096);
+    if (item.logOutput.size() > 4096) {
+        debugReport += item.logOutput.substr(item.logOutput.size() - 4096);
     } else {
-        debugReport += item->logOutput;
+        debugReport += item.logOutput;
     }
     debugReport += L"\n```\n";
 
@@ -473,7 +492,7 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     dlgData.hBtnCopyUrl = hBtnCopyUrl;
     dlgData.hBtnCopyDebug = hBtnCopyDebug;
     dlgData.logText = logText;
-    dlgData.itemUrl = item->url;
+    dlgData.itemUrl = item.url;
     dlgData.debugReport = debugReport;
 
     SetWindowSubclass(hInfoWnd, InfoDlgSubclassProc, 1, (DWORD_PTR)&dlgData);
@@ -481,23 +500,15 @@ void ShowInfoDialog(HWND hParentWnd, HINSTANCE hInstance, int itemId, QueueManag
     EnableWindow(hParentWnd, FALSE);
     SetFocus(hBtnClose);
 
-    MSG msg;
-    while (IsWindow(hInfoWnd) && GetMessageW(&msg, NULL, 0, 0)) {
-        if (!IsDialogMessageW(hInfoWnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(hInfoWnd);
 
     EnableWindow(hParentWnd, TRUE);
     SetForegroundWindow(hParentWnd);
 }
 
 // ============================================================================
-// 3. COMPONENT STATUS DIALOG (yt-dlp, Deno, FFmpeg)
+// 3. COMPONENT STATUS DIALOG (AVD, yt-dlp, Deno, FFmpeg)
 // ============================================================================
-
-#define WM_AVD_ASYNC_UPDATE_DONE (WM_USER + 105)
 
 struct DepDlgData {
     HWND hDlg = NULL;
@@ -505,6 +516,7 @@ struct DepDlgData {
     HWND hStatus = NULL;
     HWND hLocVer = NULL;
     HWND hRemVer = NULL;
+    HWND hPath = NULL;
     HWND hBtnCheck = NULL;
     HWND hBtnAction1 = NULL;
     HWND hBtnAction2 = NULL;
@@ -514,30 +526,58 @@ struct DepDlgData {
     DepChecker* pDepChecker = nullptr;
     QueueManager* pQueueMgr = nullptr;
     ConfigManager* pConfigMgr = nullptr;
-    bool isUpdating = false;
+    std::wstring lastRenderedLog;
 
     void RefreshDisplay();
 };
 
+static std::wstring FormatDialogLocationLine(const DepItem& item, int ctlId) {
+    if (ctlId == IDC_BTN_DEP_AVD) {
+        return L"Location: " + (item.localPath.empty() ? L"(Unknown)" : item.localPath) + L" [Running Application]";
+    }
+    std::wstring locDesc;
+    if (item.hasBoth) {
+        locDesc = L" [Program Folder (Priority: System PATH ignored)]";
+    } else if (item.inProgramFolder) {
+        if (item.isSubfolder) {
+            locDesc = L" [AVD Subfolder: " + item.parentDir + L"]";
+        } else {
+            locDesc = L" [Program Folder]";
+        }
+    } else if (item.inSystemPath) {
+        locDesc = L" [System PATH - read-only; updates install locally next to AVD.exe]";
+    } else {
+        locDesc = L" (Not installed yet - click Install to download next to AVD.exe)";
+    }
+    if (item.candidateCount > 1) {
+        locDesc += L" (Selected 1 of " + std::to_wstring(item.candidateCount) + L" copies in AVD)";
+    }
+    return L"Location: " + (item.localPath.empty() ? L"(Not found)" : item.localPath) + locDesc;
+}
+
 void DepDlgData::RefreshDisplay() {
     if (!pDepChecker) return;
-    DepItem item;
-    if (ctlId == IDC_BTN_DEP_AVD) item = pDepChecker->GetAvd();
-    else if (ctlId == IDC_BTN_DEP_YTDLP) item = pDepChecker->GetYtDlp();
-    else if (ctlId == IDC_BTN_DEP_DENO) item = pDepChecker->GetDeno();
-    else item = pDepChecker->GetFFmpeg();
+    DepItem item = pDepChecker->GetByCtlId(ctlId);
+    bool isCompUpdating = (item.state == DepState::Updating) || pDepChecker->IsUpdatingComponent(ctlId);
+    bool isCompChecking = pDepChecker->IsChecking() || pDepChecker->IsCheckingSingle(ctlId);
 
     std::wstring statusStr = L"Status: ";
-    if (item.state == DepState::Latest) {
+    if (isCompUpdating) {
+        statusStr += L"Blue - " + (item.updatePhase.empty() ? L"Downloading / Installing..." : item.updatePhase);
+    } else if (item.state == DepState::Latest) {
         statusStr += L"Green - Up to date (Latest version in use)";
     } else if (item.state == DepState::Outdated) {
-        statusStr += L"Yellow - Update available (New version found)";
+        if (ctlId != IDC_BTN_DEP_AVD && !item.inProgramFolder && item.inSystemPath) {
+            statusStr += L"Yellow - Update available (System PATH copy is read-only; Update installs local copy)";
+        } else {
+            statusStr += L"Yellow - Update available (New version found)";
+        }
     } else if (item.state == DepState::Missing) {
-        statusStr += L"Red - Missing! (Action required)";
+        statusStr += L"Red - Missing (Click Install to download next to AVD.exe)";
     } else {
         statusStr += L"Checking version...";
     }
-    if (!item.lastCheckError.empty() && item.latestVersion.empty()) {
+    if (!isCompUpdating && !item.lastCheckError.empty() && item.latestVersion.empty()) {
         statusStr += L" [⚠ Online check failed]";
     }
     if (hStatus) SetWindowTextW(hStatus, statusStr.c_str());
@@ -551,7 +591,7 @@ void DepDlgData::RefreshDisplay() {
         if (!item.lastCheckError.empty()) {
             remVer += L" (Warning: " + item.lastCheckError + L")";
         }
-    } else if (pDepChecker->IsChecking()) {
+    } else if (isCompChecking) {
         remVer = L"Latest Available:   Checking online releases...";
     } else if (!item.lastCheckError.empty()) {
         remVer = L"Latest Available:   ⚠ Check failed: " + item.lastCheckError;
@@ -560,66 +600,58 @@ void DepDlgData::RefreshDisplay() {
     }
     if (hRemVer) SetWindowTextW(hRemVer, remVer.c_str());
 
-    if (hEditLog) {
+    if (hPath) {
+        std::wstring locLine = FormatDialogLocationLine(item, ctlId);
+        SetWindowTextW(hPath, locLine.c_str());
+    }
+
+    if (hEditLog && item.logOutput != lastRenderedLog) {
+        lastRenderedLog = item.logOutput;
         SetWindowTextW(hEditLog, item.logOutput.c_str());
         int logLen = (int)item.logOutput.length();
         SendMessageW(hEditLog, EM_SETSEL, (WPARAM)logLen, (LPARAM)logLen);
         SendMessageW(hEditLog, EM_SCROLLCARET, 0, 0);
     }
 
-    if (hBtnAction1 && !isUpdating) {
-        if (ctlId == IDC_BTN_DEP_YTDLP) {
-            if (item.state == DepState::Outdated) {
-                EnableWindow(hBtnAction1, TRUE);
-                std::wstring btnText = L"Update to " + item.latestVersion;
-                SetWindowTextW(hBtnAction1, btnText.c_str());
-            } else if (item.state == DepState::Latest) {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Up to date");
-            } else if (item.state == DepState::Missing) {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"yt-dlp Missing");
+    if (hBtnCheck) {
+        if (isCompChecking) {
+            EnableWindow(hBtnCheck, FALSE);
+            SetWindowTextW(hBtnCheck, L"Checking...");
+        } else if (isCompUpdating) {
+            EnableWindow(hBtnCheck, FALSE);
+            SetWindowTextW(hBtnCheck, L"Check for Updates");
+        } else {
+            EnableWindow(hBtnCheck, TRUE);
+            SetWindowTextW(hBtnCheck, L"Check for Updates");
+        }
+    }
+
+    if (hBtnAction1) {
+        if (isCompUpdating) {
+            EnableWindow(hBtnAction1, FALSE);
+            std::wstring label = item.updatePhase.empty() ? L"Updating..." : item.updatePhase;
+            SetWindowTextW(hBtnAction1, label.c_str());
+        } else if (item.state == DepState::Missing && ctlId != IDC_BTN_DEP_AVD) {
+            EnableWindow(hBtnAction1, TRUE);
+            std::wstring btnText = L"Install " + item.name;
+            SetWindowTextW(hBtnAction1, btnText.c_str());
+        } else if (item.state == DepState::Outdated) {
+            EnableWindow(hBtnAction1, TRUE);
+            std::wstring btnText;
+            if (ctlId == IDC_BTN_DEP_AVD) {
+                btnText = L"Update AVD to " + item.latestVersion;
+            } else if (!item.inProgramFolder && item.inSystemPath) {
+                btnText = L"Install Local " + item.latestVersion;
             } else {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Check Updates First");
+                btnText = L"Update to " + item.latestVersion;
             }
-        } else if (ctlId == IDC_BTN_DEP_DENO) {
-            if (item.state == DepState::Outdated) {
-                EnableWindow(hBtnAction1, TRUE);
-                std::wstring btnText = L"Update to " + item.latestVersion;
-                SetWindowTextW(hBtnAction1, btnText.c_str());
-            } else if (item.state == DepState::Latest) {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Up to date");
-            } else if (item.state == DepState::Missing) {
-                EnableWindow(hBtnAction1, TRUE);
-                SetWindowTextW(hBtnAction1, L"Deno Website...");
-            } else {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Check Updates First");
-            }
-        } else if (ctlId == IDC_BTN_DEP_AVD) {
-            if (item.state == DepState::Outdated) {
-                EnableWindow(hBtnAction1, TRUE);
-                SetWindowTextW(hBtnAction1, L"Download Latest (GitHub)...");
-            } else {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Up to date");
-            }
-        } else if (ctlId == IDC_BTN_DEP_FFMPEG) {
-            if (item.state == DepState::Outdated) {
-                EnableWindow(hBtnAction1, TRUE);
-                SetWindowTextW(hBtnAction1, L"Download Latest (GitHub)...");
-            } else if (item.state == DepState::Latest) {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Up to date");
-            } else if (item.state == DepState::Missing) {
-                EnableWindow(hBtnAction1, TRUE);
-                SetWindowTextW(hBtnAction1, L"Download FFmpeg...");
-            } else {
-                EnableWindow(hBtnAction1, FALSE);
-                SetWindowTextW(hBtnAction1, L"Check Updates First");
-            }
+            SetWindowTextW(hBtnAction1, btnText.c_str());
+        } else if (item.state == DepState::Latest) {
+            EnableWindow(hBtnAction1, FALSE);
+            SetWindowTextW(hBtnAction1, L"Up to date");
+        } else {
+            EnableWindow(hBtnAction1, FALSE);
+            SetWindowTextW(hBtnAction1, L"Check Updates First");
         }
     }
 }
@@ -635,7 +667,7 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             }
             if (pData) {
                 if (id == 203) { // Check for Updates (Check only)
-                    if (pData->pDepChecker) {
+                    if (pData->pDepChecker && !pData->pDepChecker->IsUpdatingComponent(pData->ctlId)) {
                         if (pData->hBtnCheck) {
                             EnableWindow(pData->hBtnCheck, FALSE);
                             SetWindowTextW(pData->hBtnCheck, L"Checking...");
@@ -643,63 +675,51 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                         if (pData->hRemVer) {
                             SetWindowTextW(pData->hRemVer, L"Latest Available:   Connecting to GitHub...");
                         }
-                        // Target strictly this single component for instant response
                         pData->pDepChecker->StartCheckSingleAsync(pData->ctlId, hWnd);
                     }
                     return 0;
                 } else if (id == 204) { // Copy Log
                     if (pData->hEditLog) {
                         int len = GetWindowTextLengthW(pData->hEditLog);
-                        std::vector<wchar_t> buf(len + 1);
+                        std::vector<wchar_t> buf(len + 1, L'\0');
                         GetWindowTextW(pData->hEditLog, buf.data(), len + 1);
                         Utils::SetClipboardTextSafe(hWnd, buf.data());
                     }
                     return 0;
-                } else if (id == 201) { // Action 1 (Update / Download)
-                    if (pData->ctlId == IDC_BTN_DEP_AVD) {
-                        ShellExecuteW(hWnd, L"open", L"https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/latest", NULL, NULL, SW_SHOWNORMAL);
-                        return 0;
-                    } else if (pData->ctlId == IDC_BTN_DEP_FFMPEG) {
-                        ShellExecuteW(hWnd, L"open", L"https://github.com/GyanD/codexffmpeg/releases/latest", NULL, NULL, SW_SHOWNORMAL);
-                        return 0;
-                    }
+                } else if (id == 201) { // Action 1 (Install / Update locally / Self-update AVD)
+                    if (!pData->pDepChecker) return 0;
 
-                    // File-lock defense: check for active downloads before in-place self-updating yt-dlp / Deno!
                     int active = pData->pQueueMgr ? pData->pQueueMgr->GetActiveCount() : 0;
                     if (active > 0) {
                         std::wstring msg = L"Active downloads are currently running (" + std::to_wstring(active) + L" active).\n\n"
-                                           L"Updating components while downloads are running can cause Windows file-lock errors ('Access Denied') and corrupt downloads.\n\n"
-                                           L"Please pause the queue or wait for active downloads to complete before updating.";
-                        MessageBoxW(hWnd, msg.c_str(), L"AVD - Cannot Update During Active Downloads", MB_ICONWARNING);
+                                           L"Updating components or restarting AVD while downloads are running can interrupt or corrupt active transfers.\n\n"
+                                           L"Please pause the queue or wait for active downloads to finish first.";
+                        MessageBoxW(hWnd, msg.c_str(), L"AVD - Active Downloads Running", MB_ICONWARNING);
                         return 0;
                     }
 
-                    if (pData->ctlId == IDC_BTN_DEP_YTDLP) {
-                        pData->isUpdating = true;
-                        if (pData->hBtnAction1) {
-                            EnableWindow(pData->hBtnAction1, FALSE);
-                            SetWindowTextW(pData->hBtnAction1, L"Updating in background...");
-                        }
-                        if (pData->pDepChecker) {
-                            pData->pDepChecker->RunYtDlpUpdateAsync(hWnd, WM_AVD_ASYNC_UPDATE_DONE);
-                        }
-                        return 0;
-                    } else if (pData->ctlId == IDC_BTN_DEP_DENO) {
-                        auto denoItem = pData->pDepChecker->GetDeno();
-                        if (denoItem.state == DepState::Missing) {
-                            ShellExecuteW(hWnd, L"open", L"https://deno.com", NULL, NULL, SW_SHOWNORMAL);
-                            return 0;
-                        }
-                        pData->isUpdating = true;
-                        if (pData->hBtnAction1) {
-                            EnableWindow(pData->hBtnAction1, FALSE);
-                            SetWindowTextW(pData->hBtnAction1, L"Updating in background...");
-                        }
-                        if (pData->pDepChecker) {
-                            pData->pDepChecker->RunDenoUpgradeAsync(hWnd, WM_AVD_ASYNC_UPDATE_DONE);
-                        }
+                    if (pData->ctlId == IDC_BTN_DEP_AVD && pData->pDepChecker->IsUpdating()) {
+                        MessageBoxW(hWnd,
+                                    L"Another component installation or update is currently in progress.\nPlease wait for it to finish before updating AVD.",
+                                    L"AVD - Update In Progress", MB_ICONINFORMATION);
                         return 0;
                     }
+
+                    if (pData->pDepChecker->IsUpdatingComponent(pData->ctlId)) {
+                        return 0;
+                    }
+
+                    if (pData->hBtnAction1) {
+                        EnableWindow(pData->hBtnAction1, FALSE);
+                        SetWindowTextW(pData->hBtnAction1, L"Starting...");
+                    }
+                    if (pData->hBtnCheck) {
+                        EnableWindow(pData->hBtnCheck, FALSE);
+                    }
+
+                    // Lifecycle-safe: completion always routes through g_hMainWnd (safe even if user closes this dialog)
+                    pData->pDepChecker->InstallOrUpdateComponentAsync(pData->ctlId, WM_AVD_COMP_OP_DONE);
+                    return 0;
                 } else if (id == 202) { // Action 2 (Release pages)
                     if (pData->ctlId == IDC_BTN_DEP_AVD) {
                         ShellExecuteW(hWnd, L"open", L"https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases", NULL, NULL, SW_SHOWNORMAL);
@@ -711,7 +731,7 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                         ShellExecuteW(hWnd, L"open", L"https://github.com/denoland/deno/releases", NULL, NULL, SW_SHOWNORMAL);
                         return 0;
                     } else if (pData->ctlId == IDC_BTN_DEP_FFMPEG) {
-                        ShellExecuteW(hWnd, L"open", L"https://ffmpeg.org/download.html", NULL, NULL, SW_SHOWNORMAL);
+                        ShellExecuteW(hWnd, L"open", L"https://github.com/GyanD/codexffmpeg/releases", NULL, NULL, SW_SHOWNORMAL);
                         return 0;
                     }
                 }
@@ -719,35 +739,28 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             break;
         }
 
-        case (WM_USER + 104): { // WM_AVD_DEP_UPDATE from background check
+        case WM_AVD_DEP_UPDATE: {
             if (pData) {
                 pData->RefreshDisplay();
-                if (pData->hBtnCheck) {
-                    EnableWindow(pData->hBtnCheck, TRUE);
-                    SetWindowTextW(pData->hBtnCheck, L"Check for Updates");
-                }
             }
             return 0;
         }
 
-        case WM_AVD_ASYNC_UPDATE_DONE: {
-            if (pData) {
-                pData->isUpdating = false;
-                bool ok = (wParam != 0);
-                std::wstring outStr = pData->pDepChecker ? pData->pDepChecker->GetLastUpdateOutput() : L"";
-
-                if (ok) {
-                    std::wstring msg = L"Update finished successfully:\n\n" + outStr;
-                    MessageBoxW(hWnd, msg.c_str(), L"AVD - Update Complete", MB_ICONINFORMATION);
-                } else {
-                    std::wstring msg = L"Update process finished with notice/error:\n\n" + (outStr.empty() ? L"Process returned an error or timed out." : outStr);
-                    MessageBoxW(hWnd, msg.c_str(), L"AVD - Update Result", MB_ICONWARNING);
-                }
-                if (pData->hBtnCheck) {
-                    EnableWindow(pData->hBtnCheck, TRUE);
-                    SetWindowTextW(pData->hBtnCheck, L"Check for Updates");
-                }
+        case WM_AVD_COMP_OP_DONE: {
+            if (pData && (int)wParam == pData->ctlId) {
                 pData->RefreshDisplay();
+                LPARAM resCode = lParam;
+                std::wstring msg = pData->pDepChecker ? pData->pDepChecker->GetLastOpMessage(pData->ctlId) : L"";
+                if (resCode == 2) {
+                    // AVD self-update ready to restart: close dialog cleanly so main window performs restart
+                    DestroyWindow(hWnd);
+                } else if (resCode == 1) {
+                    MessageBoxW(hWnd, msg.empty() ? L"Install/Update completed successfully." : msg.c_str(),
+                                L"AVD - Update Complete", MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hWnd, msg.empty() ? L"Install/Update failed. Check the troubleshooting log for details." : msg.c_str(),
+                                L"AVD - Update Failed", MB_ICONWARNING);
+                }
             }
             return 0;
         }
@@ -767,44 +780,35 @@ static LRESULT CALLBACK DepDlgSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
 }
 
 void ShowComponentStatusDialog(HWND hParentWnd, HINSTANCE hInstance, int ctlId, DepChecker& depChecker, ConfigManager& configMgr, QueueManager& queueMgr, HFONT hFontNormal, HFONT hFontBold, HFONT hFontMonospace) {
-    DepItem item;
+    DepItem item = depChecker.GetByCtlId(ctlId);
     std::wstring dlgTitle;
     std::wstring compHeader;
     std::wstring roleDesc;
-    std::wstring act1Text;
     std::wstring act2Text;
 
     if (ctlId == IDC_BTN_DEP_AVD) {
-        item = depChecker.GetAvd();
         dlgTitle = L"AVD - Application Version & Update Status";
         compHeader = L"AVD - Advanced Video Downloader (AVD.exe v" AVD_VERSION_WSTR L")";
-        roleDesc = L"AVD is a lightweight, portable native Windows GUI frontend built with C++17 and Win32/GDI APIs. Configuration and download history persist strictly to local config.ini and history.ini files next to AVD.exe.\r\n\r\nUse 'Check for Updates' to query GitHub releases for new AVD application builds.";
-        act1Text = (item.state == DepState::Outdated) ? L"Download Latest (GitHub)..." : L"Up to date";
+        roleDesc = L"AVD is a lightweight, portable native Windows GUI frontend built with C++17 and Win32/GDI APIs. Configuration and download history persist strictly to local config.ini and history.ini files next to AVD.exe.\r\n\r\nWhen a newer release is found, clicking Update downloads the verified AVD.exe release, swaps the binary atomically, and restarts AVD automatically.";
         act2Text = L"GitHub Releases...";
     } else if (ctlId == IDC_BTN_DEP_YTDLP) {
-        item = depChecker.GetYtDlp();
         dlgTitle = L"AVD - yt-dlp Core Engine Status";
         compHeader = L"yt-dlp Core Downloader Engine (yt-dlp.exe)";
-        roleDesc = L"yt-dlp is the main media extraction engine used by AVD. It downloads videos and audio streams from YouTube, Twitter/X, and thousands of supported websites, handling format selection, playlist parsing, and direct video streaming.\r\n\r\nKeeping yt-dlp up to date is critical because streaming services frequently change their anti-bot algorithms and video extraction endpoints.";
-        act1Text = (item.state == DepState::Outdated) ? (L"Update to " + item.latestVersion) : L"Up to date";
+        roleDesc = L"yt-dlp is the main media extraction engine used by AVD. Keeping yt-dlp up to date is critical because streaming services frequently change their anti-bot algorithms.\r\n\r\nUpdates and automatic installs are always saved locally next to AVD.exe and NEVER modify global system PATH binaries.";
         act2Text = L"GitHub Releases...";
     } else if (ctlId == IDC_BTN_DEP_DENO) {
-        item = depChecker.GetDeno();
         dlgTitle = L"AVD - Deno JavaScript Runtime Status";
         compHeader = L"Deno JavaScript Runtime (deno.exe)";
-        roleDesc = L"Deno is required by yt-dlp to solve YouTube's n-sig anti-bot JavaScript challenges. Without Deno or a JavaScript runtime, YouTube may throttle download speeds or block requests with HTTP 403 Forbidden errors.\r\n\r\nDeno should be placed in the AVD folder or in your Windows system PATH.";
-        act1Text = (item.state == DepState::Outdated) ? (L"Update to " + item.latestVersion) : ((item.state == DepState::Missing) ? L"Deno Website..." : L"Up to date");
+        roleDesc = L"Deno is required by yt-dlp to solve YouTube's n-sig anti-bot JavaScript challenges.\r\n\r\nAVD downloads deno-x86_64-pc-windows-msvc.zip directly from official GitHub releases and unpacks deno.exe next to AVD.exe without modifying your global system PATH.";
         act2Text = L"GitHub Releases...";
     } else {
-        item = depChecker.GetFFmpeg();
         dlgTitle = L"AVD - FFmpeg Media Processor Status";
         compHeader = L"FFmpeg Media Processor (ffmpeg.exe)";
-        roleDesc = L"FFmpeg is used by yt-dlp to merge separate high-resolution video streams (1080p, 1440p, 4K) and audio tracks into single MP4 files. It is also used to process .m3u8 HLS streams and extract audio files (MP3, WAV, AAC, OPUS).\r\n\r\nFFmpeg can be placed in the AVD folder or in your Windows system PATH.";
-        act1Text = (item.state == DepState::Outdated) ? L"Download Latest (GitHub)..." : ((item.state == DepState::Missing) ? L"Download FFmpeg..." : L"Up to date");
-        act2Text = L"FFmpeg Official Site...";
+        roleDesc = L"FFmpeg merges HD video and audio streams (1080p, 4K), processes .m3u8 HLS streams, and extracts audio tracks (MP3, WAV, AAC, OPUS).\r\n\r\nAVD downloads the official GyanD essentials ZIP release and unpacks ffmpeg.exe & ffprobe.exe next to AVD.exe without modifying global system PATH copies.";
+        act2Text = L"GitHub Releases...";
     }
 
-    int clientW = 670;
+    int clientW = 680;
     int clientH = 515;
 
     RECT rcDlg = { 0, 0, clientW, clientH };
@@ -812,10 +816,8 @@ void ShowComponentStatusDialog(HWND hParentWnd, HINSTANCE hInstance, int ctlId, 
     int winW = rcDlg.right - rcDlg.left;
     int winH = rcDlg.bottom - rcDlg.top;
 
-    RECT rcMain;
-    GetWindowRect(hParentWnd, &rcMain);
-    int px = rcMain.left + ((rcMain.right - rcMain.left) - winW) / 2;
-    int py = rcMain.top + ((rcMain.bottom - rcMain.top) - winH) / 2;
+    int px = 0, py = 0;
+    ComputeClampedDialogPos(hParentWnd, winW, winH, px, py);
 
     HWND hDlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
@@ -827,134 +829,70 @@ void ShowComponentStatusDialog(HWND hParentWnd, HINSTANCE hInstance, int ctlId, 
     );
     Dialogs::g_hActiveDepDlg = hDlg;
 
-    // Component Title Header
     HWND hHeader = CreateWindowExW(0, L"STATIC", compHeader.c_str(),
                                   WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                   18, 14, clientW - 36, 22, hDlg, NULL, hInstance, NULL);
     SendMessageW(hHeader, WM_SETFONT, (WPARAM)hFontBold, TRUE);
 
-    // Status Line
-    std::wstring statusStr = L"Status: ";
-    if (item.state == DepState::Latest) {
-        statusStr += L"Green - Up to date (Latest version in use)";
-    } else if (item.state == DepState::Outdated) {
-        statusStr += L"Yellow - Update available (New version found)";
-    } else if (item.state == DepState::Missing) {
-        statusStr += L"Red - Missing! (Action required)";
-    } else {
-        statusStr += L"Checking version...";
-    }
-    if (!item.lastCheckError.empty() && item.latestVersion.empty()) {
-        statusStr += L" [⚠ Online check failed]";
-    }
-    HWND hStatus = CreateWindowExW(0, L"STATIC", statusStr.c_str(),
+    HWND hStatus = CreateWindowExW(0, L"STATIC", L"",
                                   WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                   18, 38, clientW - 36, 18, hDlg, NULL, hInstance, NULL);
     SendMessageW(hStatus, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
-    // Installed Version
-    std::wstring locVer = L"Installed Version:  " + (item.localVersion.empty() ? L"Not installed / Not found" : item.localVersion);
-    HWND hLocVer = CreateWindowExW(0, L"STATIC", locVer.c_str(),
+    HWND hLocVer = CreateWindowExW(0, L"STATIC", L"",
                                    WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                    18, 58, clientW - 36, 18, hDlg, NULL, hInstance, NULL);
     SendMessageW(hLocVer, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
-    // Latest Remote Version
-    std::wstring remVer;
-    if (!item.latestVersion.empty()) {
-        remVer = L"Latest Available:   " + item.latestVersion;
-        if (!item.lastCheckError.empty()) {
-            remVer += L" (Warning: " + item.lastCheckError + L")";
-        }
-    } else if (depChecker.IsChecking()) {
-        remVer = L"Latest Available:   Checking online releases...";
-    } else if (!item.lastCheckError.empty()) {
-        remVer = L"Latest Available:   ⚠ Check failed: " + item.lastCheckError;
-    } else {
-        remVer = L"Latest Available:   [Click 'Check for Updates' to verify online]";
-    }
-    HWND hRemVer = CreateWindowExW(0, L"STATIC", remVer.c_str(),
+    HWND hRemVer = CreateWindowExW(0, L"STATIC", L"",
                                    WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                    18, 78, clientW - 36, 18, hDlg, NULL, hInstance, NULL);
     SendMessageW(hRemVer, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
-    // Binary Path
-    std::wstring locDesc;
-    if (item.hasBoth) {
-        locDesc = L" [Program Folder (Priority: System PATH ignored)]";
-    } else if (item.inProgramFolder) {
-        if (item.isSubfolder) {
-            locDesc = L" [AVD Subfolder: " + item.parentDir + L"]";
-        } else {
-            locDesc = L" [Program Folder]";
-        }
-    } else if (item.inSystemPath) {
-        locDesc = L" [System PATH]";
-    } else {
-        locDesc = L" (Not found in program folder or system PATH)";
-    }
-    if (item.candidateCount > 1) {
-        locDesc += L" (Selected 1 of " + std::to_wstring(item.candidateCount) + L" copies in AVD)";
-    }
-    std::wstring binPath = L"Location: " + (item.localPath.empty() ? L"(Not found)" : item.localPath) + locDesc;
-    HWND hPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", binPath.c_str(),
+    HWND hPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                  WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP,
                                  18, 100, clientW - 36, 23, hDlg, NULL, hInstance, NULL);
     SendMessageW(hPath, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
-    // Role Description Group / Edit with vertical scrolling support and full height
     HWND hDesc = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", roleDesc.c_str(),
                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_TABSTOP,
                                  18, 126, clientW - 36, 82, hDlg, NULL, hInstance, NULL);
     SendMessageW(hDesc, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
-    // Log Section Header
     HWND hLogLbl = CreateWindowExW(0, L"STATIC", L"Activity & Update Troubleshooting Log:",
                                   WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                   18, 216, clientW - 36, 18, hDlg, NULL, hInstance, NULL);
     SendMessageW(hLogLbl, WM_SETFONT, (WPARAM)hFontBold, TRUE);
 
-    // Multiline Log Box
-    HWND hEditLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", item.logOutput.c_str(),
+    HWND hEditLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_TABSTOP,
                                     18, 238, clientW - 36, 218, hDlg, (HMENU)101, hInstance, NULL);
     SendMessageW(hEditLog, WM_SETFONT, (WPARAM)hFontMonospace, TRUE);
-    int logLen = (int)item.logOutput.length();
-    SendMessageW(hEditLog, EM_SETSEL, (WPARAM)logLen, (LPARAM)logLen);
-    SendMessageW(hEditLog, EM_SCROLLCARET, 0, 0);
 
-    // Bottom Action Buttons at y=466, h=32 (Wide buttons with balanced spacing to prevent label truncation)
     HWND hBtnCheck = CreateWindowExW(0, L"BUTTON", L"Check for Updates",
                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
                                      18, 466, 130, 32, hDlg, (HMENU)203, hInstance, NULL);
     SendMessageW(hBtnCheck, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
-    HWND hBtnAct1 = CreateWindowExW(0, L"BUTTON", act1Text.c_str(),
+    HWND hBtnAct1 = CreateWindowExW(0, L"BUTTON", L"Up to date",
                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                    156, 466, 165, 32, hDlg, (HMENU)201, hInstance, NULL);
+                                    156, 466, 178, 32, hDlg, (HMENU)201, hInstance, NULL);
     SendMessageW(hBtnAct1, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
     HWND hBtnAct2 = CreateWindowExW(0, L"BUTTON", act2Text.c_str(),
                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                    329, 466, 150, 32, hDlg, (HMENU)202, hInstance, NULL);
+                                    342, 466, 142, 32, hDlg, (HMENU)202, hInstance, NULL);
     SendMessageW(hBtnAct2, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
     HWND hBtnCopyLog = CreateWindowExW(0, L"BUTTON", L"📋 Copy Log",
                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                       487, 466, 95, 32, hDlg, (HMENU)204, hInstance, NULL);
+                                       492, 466, 98, 32, hDlg, (HMENU)204, hInstance, NULL);
     SendMessageW(hBtnCopyLog, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
 
     HWND hBtnClose = CreateWindowExW(0, L"BUTTON", L"Close",
                                      WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                                     590, 466, 62, 32, hDlg, (HMENU)IDCANCEL, hInstance, NULL);
+                                     598, 466, 64, 32, hDlg, (HMENU)IDCANCEL, hInstance, NULL);
     SendMessageW(hBtnClose, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
-
-    // Enable/disable Update Button based on state
-    if (item.state != DepState::Outdated) {
-        if (ctlId == IDC_BTN_DEP_YTDLP || item.state == DepState::Latest) {
-            EnableWindow(hBtnAct1, FALSE);
-        }
-    }
 
     DepDlgData dlgData;
     dlgData.hDlg = hDlg;
@@ -962,6 +900,7 @@ void ShowComponentStatusDialog(HWND hParentWnd, HINSTANCE hInstance, int ctlId, 
     dlgData.hStatus = hStatus;
     dlgData.hLocVer = hLocVer;
     dlgData.hRemVer = hRemVer;
+    dlgData.hPath = hPath;
     dlgData.hBtnCheck = hBtnCheck;
     dlgData.hBtnAction1 = hBtnAct1;
     dlgData.hBtnAction2 = hBtnAct2;
@@ -971,19 +910,14 @@ void ShowComponentStatusDialog(HWND hParentWnd, HINSTANCE hInstance, int ctlId, 
     dlgData.pDepChecker = &depChecker;
     dlgData.pQueueMgr = &queueMgr;
     dlgData.pConfigMgr = &configMgr;
+    dlgData.RefreshDisplay();
 
     SetWindowSubclass(hDlg, DepDlgSubclassProc, 1, (DWORD_PTR)&dlgData);
 
     EnableWindow(hParentWnd, FALSE);
     SetFocus(hBtnClose);
 
-    MSG msg;
-    while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0)) {
-        if (!IsDialogMessageW(hDlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    RunModalLoop(hDlg);
 
     EnableWindow(hParentWnd, TRUE);
     SetForegroundWindow(hParentWnd);

@@ -702,11 +702,13 @@ int main() {
         assert(!ExternalIPC::ParseAvdUri(L"avd://download?url=javascript:alert(1)", badReq));
         assert(!ExternalIPC::ParseAvdUri(L"avd://download?url=file:///C:/Windows/win.ini", badReq));
 
-        // B. CLI arg parsing
+        // B. CLI arg parsing (including ignoring --cleanup-old-exe <pid> self-update flag)
         std::vector<ExternalDownloadRequest> cliReqs;
         bool unreg = false;
+        assert(!ExternalIPC::ParseExternalArgs({ L"--cleanup-old-exe", L"12345" }, cliReqs, unreg));
+        assert(cliReqs.empty() && !unreg);
         assert(ExternalIPC::ParseExternalArgs(
-            { L"--url", L"https://youtube.com/watch?v=dQw4w9WgXcQ", L"--title", L"Demo", L"--format", L"auto", L"--referer", L"https://youtube.com/" },
+            { L"--cleanup-old-exe", L"9999", L"--url", L"https://youtube.com/watch?v=dQw4w9WgXcQ", L"--title", L"Demo", L"--format", L"auto", L"--referer", L"https://youtube.com/" },
             cliReqs, unreg));
         assert(!unreg);
         assert(cliReqs.size() == 1);
@@ -895,6 +897,61 @@ int main() {
         std::wcout << L"[PASS] ExternalIPC parsers & live loopback HTTP bridge (ping, origin guard, queue)\n";
     }
 
-    std::wcout << L"\nALL 18 UNIT TESTS PASSED SUCCESSFULLY!\n";
+    // 19. Test QueueManager thread-safe snapshots, formatCode history restore, componentsReady gate, and Shutdown
+    {
+        QueueManager qm;
+        qm.Init(NULL, appDir);
+
+        // Verify LoadInitialHistory restores formatCode accurately for Retry/UI icons
+        std::vector<HistoryItem> histItems;
+        HistoryItem hMp3;
+        hMp3.filename = L"song.mp3";
+        hMp3.format = L"MP3";
+        hMp3.url = L"https://example.com/song";
+        hMp3.fullPath = appDir + L"\\nonexistent_song.mp3";
+        histItems.push_back(hMp3);
+
+        HistoryItem hMp4;
+        hMp4.filename = L"movie.mp4";
+        hMp4.format = L"MP4";
+        hMp4.url = L"https://example.com/movie";
+        hMp4.fullPath = appDir + L"\\nonexistent_movie.mp4";
+        histItems.push_back(hMp4);
+
+        HistoryItem hAud;
+        hAud.filename = L"track.flac";
+        hAud.format = L"Audio";
+        hAud.url = L"https://example.com/track";
+        hAud.fullPath = appDir + L"\\nonexistent_track.flac";
+        histItems.push_back(hAud);
+
+        qm.LoadInitialHistory(histItems);
+        auto snaps = qm.GetAllItemSnapshots();
+        assert(snaps.size() == 3);
+        assert(snaps[0].formatCode == 2); // MP3
+        assert(snaps[1].formatCode == 1); // MP4
+        assert(snaps[2].formatCode == 3); // Audio
+
+        // Verify SetComponentsReady(false) holds queued items without dispatching workers
+        qm.SetComponentsReady(false);
+        assert(!qm.AreComponentsReady());
+        int heldId = qm.AddItem(L"https://example.com/held_until_ready", L"held_clip", 1, appDir + L"\\Downloads");
+        qm.ProcessQueue();
+        QueueItemSnapshot heldSnap;
+        assert(qm.GetItemSnapshot(heldId, heldSnap));
+        assert(heldSnap.status == ItemStatus::Queued);
+        assert(qm.GetActiveCount() == 0);
+
+        // Verify MarkItemMissing and Shutdown
+        assert(qm.MarkItemMissing(heldId));
+        assert(qm.GetItemSnapshot(heldId, heldSnap));
+        assert(heldSnap.status == ItemStatus::Failed);
+        assert(heldSnap.statusText == L"Missing");
+        qm.Shutdown();
+
+        std::wcout << L"[PASS] QueueManager snapshots, history formatCode restore, componentsReady gate & Shutdown\n";
+    }
+
+    std::wcout << L"\nALL 19 UNIT TESTS PASSED SUCCESSFULLY!\n";
     return 0;
 }

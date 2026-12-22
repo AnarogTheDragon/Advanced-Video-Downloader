@@ -37,25 +37,28 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ### Browser Extension & External IPC Integration
 - **`avd://` Protocol & Loopback HTTP Bridge (`127.0.0.1:45890`)**: Registers per-user `HKCU\Software\Classes\avd` (`--unregister-protocol` to remove) and hosts a local loopback HTTP endpoint (`/ping`, `/download`, `OPTIONS` preflight) trusting Chrome (`chrome-extension://`) and Firefox (`moz-extension://`) extension origins with support for `url`, `title`, `format`, and `referer`.
 
-### Component Status, Asynchronous Updates & Diagnostics
-- **Status Pills (`AVD`, `yt-dlp`, `Deno`, `FFmpeg`)**: Two-row bottom status bar with dedicated version pill for AVD itself plus live color-coded indicators (**Green** up to date, **Yellow** update available, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and troubleshooting logs.
-- **Manual Check-Only Control & Anti-MITM Default**: **Auto-check updates** is disabled by default; click **`🔄 Check Updates`** (or **Check for Updates** inside a component dialog) to query GitHub Releases via WinHTTP with fail-fast timeouts and explicit diagnostics for HTTP `403` rate limits, `404`, `5xx`, DNS, or timeouts.
-- **Non-Freezing Updates with File-Lock Protection**: Runs `yt-dlp -U` and `deno upgrade` asynchronously in background threads (blocks updates while downloads are active to prevent Windows file-lock corruption) and maintains bounded per-component logs with one-click copy.
+### Component Status, Automatic Setup & Self-Update
+- **Status Pills (`AVD`, `yt-dlp`, `Deno`, `FFmpeg`)**: Two-row bottom status bar with live color-coded indicators (**Green** up to date, **Yellow** update available, **Blue** downloading/extracting, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and bounded troubleshooting logs.
+- **Zero-Friction First-Run Setup**: When launched in a fresh folder without `yt-dlp.exe`, `deno.exe`, or `ffmpeg.exe`, AVD automatically downloads, unpacks, verifies, and installs the missing tools directly beside `AVD.exe` in the background (never modifying your system `PATH` and letting you queue links immediately).
+- **Direct GitHub Release Updates & ZIP Unpacking**: Downloads verified Windows x64 release assets directly over HTTPS from official GitHub hosts (`yt-dlp.exe`, `deno-x86_64-pc-windows-msvc.zip`, `ffmpeg-*-essentials_build.zip` including `ffprobe.exe`), validates ZIP/PE headers, unpacks via native Windows `tar.exe` (with PowerShell fallback), and atomically swaps binaries with rollback protection—plus redirect fallback if the unauthenticated GitHub API hits `HTTP 403` rate limits.
+- **Global `PATH` Protection & Local Shadowing**: AVD **never modifies or overwrites** binaries located in your global system `PATH`. If an older tool is detected in `PATH`, clicking **`Install Local`** downloads the newest version next to `AVD.exe` so AVD uses its own up-to-date local copy while leaving system-wide tools untouched.
+- **AVD Self-Update**: Clicking **`Update AVD`** downloads the verified x64 `AVD.exe` release, swaps the binary atomically with rollback safety, restarts into the new version, and cleans up `AVD.exe.old` automatically—with zero `.bat` scripts and zero `%TEMP%` litter.
+- **Manual Check-Only Control & Anti-MITM Default**: **Auto-check updates** stays disabled by default once tools are installed; click **`🔄 Check Updates`** whenever you want to check versions without auto-modifying files. Updates are safely gated while downloads are active to prevent file-lock corruption.
 
 ---
 
 ## Prerequisites
 
-`AVD.exe` (~1.6 MB standalone executable) orchestrates the following external command-line tools. Place them in the **same folder as `AVD.exe`** (or a subfolder up to 4 levels deep—local copies take strict priority) or ensure they are available in your Windows **`PATH`**:
+`AVD.exe` (~1.7 MB standalone executable) automatically downloads and manages the following tools locally beside `AVD.exe` on first run (or uses existing copies in AVD's folder / Windows `PATH`, with local copies taking strict priority):
 
-| Component | Role | Where to Get |
+| Component | Role | Release Source |
 |---|---|---|
 | **`yt-dlp.exe`** | Core video & audio extraction engine | [yt-dlp Releases](https://github.com/yt-dlp/yt-dlp/releases) |
-| **`deno.exe`** | JavaScript runtime for solving YouTube anti-bot challenges | [Deno Releases](https://github.com/denoland/deno/releases) |
-| **`ffmpeg.exe`** | Muxing HD video/audio streams & extracting MP3/audio | [GyanD FFmpeg Builds](https://github.com/GyanD/codexffmpeg/releases) / [ffmpeg.org](https://ffmpeg.org/download.html) |
+| **`deno.exe`** | JavaScript runtime for solving YouTube anti-bot challenges | [Deno Releases](https://github.com/denoland/deno/releases) (`deno-x86_64-pc-windows-msvc.zip`) |
+| **`ffmpeg.exe`** (+ `ffprobe.exe`) | Muxing HD video/audio streams & extracting MP3/audio | [GyanD FFmpeg Builds](https://github.com/GyanD/codexffmpeg/releases) (`essentials_build.zip`) |
 
 > [!TIP]
-> On startup, AVD checks for `yt-dlp.exe`, `deno.exe`, and `ffmpeg.exe` locally first (scanning up to 4 directory levels under AVD's folder) before falling back to system `PATH`.
+> You can still place your own `yt-dlp.exe`, `deno.exe`, or `ffmpeg.exe` next to `AVD.exe` (or in a subfolder up to 4 levels deep) for completely offline portable use. Local copies always take priority over system `PATH`.
 
 ---
 
@@ -64,8 +67,7 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ### Option 1: Download Pre-Built Release (Recommended)
 1. Download **`AVD.exe`** from the [**Latest Release**](https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/latest).
 2. Place it in any portable folder on Windows 10/11 (e.g., `C:\Tools\AVD`).
-3. Ensure **`yt-dlp.exe`**, **`deno.exe`**, and **`ffmpeg.exe`** are placed next to `AVD.exe` or accessible in your Windows `PATH`.
-4. Run **`AVD.exe`**. Downloaded media saves by default to `Downloads\` next to `AVD.exe` unless you choose a custom folder.
+3. Run **`AVD.exe`** — any missing tools (`yt-dlp.exe`, `deno.exe`, `ffmpeg.exe`) are installed automatically into the same folder without modifying your Windows `PATH`. Downloaded media saves by default to `Downloads\` next to `AVD.exe` unless you choose a custom folder.
 
 ### Option 2: Build from Source
 

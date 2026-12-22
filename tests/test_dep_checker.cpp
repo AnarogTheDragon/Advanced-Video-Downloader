@@ -31,7 +31,7 @@ int main() {
 
     // Test offline default check (zero network calls, safe against MITM)
     checker.StartCheckAsync(false);
-    Sleep(200);
+    for (int i = 0; i < 200 && checker.IsChecking(); ++i) Sleep(25);
 
     avd = checker.GetAvd();
     ytdlp = checker.GetYtDlp();
@@ -50,7 +50,7 @@ int main() {
 
     // Run explicit online check
     checker.StartCheckAsync(true);
-    Sleep(2500);
+    for (int i = 0; i < 400 && checker.IsChecking(); ++i) Sleep(25);
 
     avd = checker.GetAvd();
     ytdlp = checker.GetYtDlp();
@@ -216,6 +216,174 @@ int main() {
     // Must end with a valid clean newline
     assert(stressItem.logOutput.back() == L'\n');
     std::wcout << L"[PASS] Priority 11b: Log buffer capping strictly bounds memory to <= 12KB with 1000+ entries." << std::endl;
+
+    // Test 12: Exact Release Asset Selection (AVD, yt-dlp, Deno x64 zip, FFmpeg essentials zip)
+    {
+        DepChecker::GitHubReleaseResult mockRel;
+        mockRel.success = true;
+        mockRel.tagName = "v2.9.9";
+        mockRel.assets = {
+            { "deno-aarch64-pc-windows-msvc.zip", "https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-pc-windows-msvc.zip", 100 },
+            { "deno-x86_64-pc-windows-msvc.zip.sha256sum", "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip.sha256sum", 100 },
+            { "deno-x86_64-pc-windows-msvc.from-2.9.8.bsdiff", "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.from-2.9.8.bsdiff", 100 },
+            { "denort-x86_64-pc-windows-msvc.zip", "https://github.com/denoland/deno/releases/download/v2.9.9/denort-x86_64-pc-windows-msvc.zip", 100 },
+            { "deno-x86_64-pc-windows-msvc.zip", "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip", 44000000 }
+        };
+        DepChecker::GitHubAsset picked;
+        assert(DepChecker::SelectReleaseAsset(IDC_BTN_DEP_DENO, mockRel, picked));
+        assert(picked.name == "deno-x86_64-pc-windows-msvc.zip");
+
+        DepChecker::GitHubReleaseResult mockFf;
+        mockFf.success = true;
+        mockFf.tagName = "9.1";
+        mockFf.assets = {
+            { "ffmpeg-9.1-essentials_build.7z", "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z", 100 },
+            { "ffmpeg-9.1-full_build-shared.zip", "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip", 100 },
+            { "ffmpeg-9.1-essentials_build.zip", "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip", 119000000 },
+            { "ffmpeg-9.1-full_build.zip", "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip", 264000000 }
+        };
+        assert(DepChecker::SelectReleaseAsset(IDC_BTN_DEP_FFMPEG, mockFf, picked));
+        assert(picked.name == "ffmpeg-9.1-essentials_build.zip");
+
+        DepChecker::GitHubReleaseResult mockYt;
+        mockYt.success = true;
+        mockYt.assets = {
+            { "yt-dlp_x86.exe", "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_x86.exe", 100 },
+            { "yt-dlp_arm64.exe", "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_arm64.exe", 100 },
+            { "yt-dlp.exe", "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe", 23000000 }
+        };
+        assert(DepChecker::SelectReleaseAsset(IDC_BTN_DEP_YTDLP, mockYt, picked));
+        assert(picked.name == "yt-dlp.exe");
+
+        DepChecker::GitHubReleaseResult mockAvd;
+        mockAvd.success = true;
+        mockAvd.assets = {
+            { "AVD.exe", "https://github.com/AnarogTheDragon/Advanced-Video-Downloader/releases/download/v1.0.2/AVD.exe", 1700000 }
+        };
+        assert(DepChecker::SelectReleaseAsset(IDC_BTN_DEP_AVD, mockAvd, picked));
+        assert(picked.name == "AVD.exe");
+
+        // Verify live Deno release JSON (>64KB) parses completely and finds deno-x86_64-pc-windows-msvc.zip
+        auto liveDeno = DepChecker::FetchGitHubLatestRelease(L"denoland/deno");
+        if (liveDeno.success) {
+            assert(DepChecker::SelectReleaseAsset(IDC_BTN_DEP_DENO, liveDeno, picked));
+            assert(picked.name == "deno-x86_64-pc-windows-msvc.zip");
+        }
+        std::wcout << L"[PASS] Priority 12: Exact Windows x64 release asset selection (AVD, yt-dlp, Deno zip, FFmpeg essentials zip)." << std::endl;
+    }
+
+    // Test 13: Trusted HTTPS Download URL Allowlist
+    {
+        assert(DepChecker::IsTrustedDownloadUrl(L"https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip"));
+        assert(DepChecker::IsTrustedDownloadUrl(L"https://release-assets.githubusercontent.com/github-production-release-asset/123/abc"));
+        assert(DepChecker::IsTrustedDownloadUrl(L"https://objects.githubusercontent.com/some-asset"));
+        assert(!DepChecker::IsTrustedDownloadUrl(L"http://github.com/denoland/deno/releases/download/v2.9.9/deno.zip"));
+        assert(!DepChecker::IsTrustedDownloadUrl(L"https://evilgithub.com/file.exe"));
+        assert(!DepChecker::IsTrustedDownloadUrl(L"https://githubusercontent.com.evil.com/file.exe"));
+        assert(!DepChecker::IsTrustedDownloadUrl(L"https://example.com/malware.exe"));
+        assert(!DepChecker::IsTrustedDownloadUrl(L"file:///C:/Windows/System32/cmd.exe"));
+        std::wcout << L"[PASS] Priority 13: Strict HTTPS GitHub host allowlist verified." << std::endl;
+    }
+
+    // Test 14: Global PATH Protection & Local Install Path Resolution
+    {
+        assert(Utils::IsPathInsideDirectory(L"E:\\AVD\\ffmpeg.exe", L"E:\\AVD"));
+        assert(Utils::IsPathInsideDirectory(L"E:\\AVD\\bin\\ffmpeg.exe", L"E:\\AVD"));
+        assert(!Utils::IsPathInsideDirectory(L"E:\\AVD2\\ffmpeg.exe", L"E:\\AVD"));
+        assert(!Utils::IsPathInsideDirectory(L"C:\\ffmpeg\\bin\\ffmpeg.exe", L"E:\\AVD"));
+
+        // PATH-only component -> MUST resolve local install path to E:\AVD\ffmpeg.exe (never C:\ffmpeg\bin!)
+        Utils::ResolvedComponent pathOnly;
+        pathOnly.found = true;
+        pathOnly.inProgramFolder = false;
+        pathOnly.inSystemPath = true;
+        pathOnly.systemPath = L"C:\\ffmpeg\\bin\\ffmpeg.exe";
+        pathOnly.path = pathOnly.systemPath;
+        assert(Utils::PathsEqual(DepChecker::ResolveLocalInstallPath(L"E:\\AVD", pathOnly, L"ffmpeg.exe"), L"E:\\AVD\\ffmpeg.exe"));
+
+        // Missing component -> installs directly in E:\AVD\deno.exe
+        Utils::ResolvedComponent missingComp;
+        assert(Utils::PathsEqual(DepChecker::ResolveLocalInstallPath(L"E:\\AVD", missingComp, L"deno.exe"), L"E:\\AVD\\deno.exe"));
+
+        // Subfolder component inside AVD -> updates in place inside AVD subfolder
+        Utils::ResolvedComponent subComp;
+        subComp.found = true;
+        subComp.inProgramFolder = true;
+        subComp.isSubfolder = true;
+        subComp.programPath = L"E:\\AVD\\bin\\ffmpeg.exe";
+        assert(Utils::PathsEqual(DepChecker::ResolveLocalInstallPath(L"E:\\AVD", subComp, L"ffmpeg.exe"), L"E:\\AVD\\bin\\ffmpeg.exe"));
+
+        std::wcout << L"[PASS] Priority 14: Global PATH protection & local install target shadowing verified." << std::endl;
+    }
+
+    // Test 15: PE Validation, ZIP Unpacking, and Atomic Replacement with Out-of-Tree Guard
+    {
+        std::wstring workRoot = L"E:\\AVD\\build\\test_updater_sandbox";
+        Utils::DeleteDirectoryRecursive(workRoot);
+        Utils::EnsureDirectoryExists(workRoot + L"\\app");
+        Utils::EnsureDirectoryExists(workRoot + L"\\zip_src\\nested\\bin");
+
+        // Validate real PE64 binary vs invalid text file
+        assert(Utils::ValidatePEExecutable(L"E:\\AVD\\AVD.exe", true));
+        std::wstring fakeHtml = workRoot + L"\\fake.exe";
+        {
+            HANDLE hf = CreateFileW(fakeHtml.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            assert(hf != INVALID_HANDLE_VALUE);
+            const char* html = "<html><body>502 Bad Gateway</body></html>";
+            DWORD wr = 0;
+            WriteFile(hf, html, (DWORD)strlen(html), &wr, NULL);
+            CloseHandle(hf);
+        }
+        assert(!Utils::ValidatePEExecutable(fakeHtml, false));
+        assert(!Utils::ValidateZipFile(fakeHtml));
+
+        // Copy valid PE64 into zip source and compress using native Windows tar.exe (-a -c -f .zip)
+        std::wstring srcBin = workRoot + L"\\zip_src\\nested\\bin\\mock_tool.exe";
+        assert(CopyFileW(L"E:\\AVD\\AVD.exe", srcBin.c_str(), FALSE));
+
+        std::wstring zipFile = workRoot + L"\\mock_pkg.zip";
+        int zipRc = -1;
+        DepChecker::RunProcessGetOutput(L"C:\\Windows\\System32\\tar.exe",
+                                        L"-a -cf \"" + zipFile + L"\" -C \"" + workRoot + L"\\zip_src\" nested",
+                                        15000, false, &zipRc, workRoot);
+        assert(zipRc == 0);
+        assert(Utils::ValidateZipFile(zipFile));
+
+        // Unpack via DepChecker::ExtractZipArchive and locate nested binary
+        std::wstring extractDir = workRoot + L"\\extracted";
+        std::wstring err;
+        assert(DepChecker::ExtractZipArchive(zipFile, extractDir, err));
+
+        std::wstring foundBin;
+        assert(DepChecker::FindFileRecursive(extractDir, L"mock_tool.exe", foundBin));
+        assert(Utils::IsPathInsideDirectory(foundBin, extractDir));
+        assert(Utils::ValidatePEExecutable(foundBin, true));
+
+        // AtomicReplaceLocalBinary MUST refuse paths outside appDir (global PATH protection!)
+        assert(!DepChecker::AtomicReplaceLocalBinary(foundBin, workRoot + L"\\outside_path.exe", workRoot + L"\\app", false, false, err));
+        assert(!Utils::FileExists(workRoot + L"\\outside_path.exe"));
+
+        // AtomicReplaceLocalBinary MUST succeed inside appDir and replace existing file cleanly
+        std::wstring localTarget = workRoot + L"\\app\\mock_tool.exe";
+        assert(CopyFileW(fakeHtml.c_str(), localTarget.c_str(), FALSE));
+        assert(DepChecker::AtomicReplaceLocalBinary(foundBin, localTarget, workRoot + L"\\app", true, false, err));
+        assert(Utils::ValidatePEExecutable(localTarget, true));
+        assert(!Utils::FileExists(localTarget + L".old"));
+
+        // Self-update mode (keepOldBackup=true) preserves .old backup for next-process cleanup
+        std::wstring secondStage = workRoot + L"\\stage2.exe";
+        assert(CopyFileW(L"E:\\AVD\\AVD.exe", secondStage.c_str(), FALSE));
+        assert(DepChecker::AtomicReplaceLocalBinary(secondStage, localTarget, workRoot + L"\\app", true, true, err));
+        assert(Utils::ValidatePEExecutable(localTarget, true));
+        assert(Utils::FileExists(localTarget + L".old"));
+
+        Utils::DeleteDirectoryRecursive(workRoot);
+        std::wcout << L"[PASS] Priority 15: PE validation, ZIP extraction, and atomic local replacement (with PATH guard) verified." << std::endl;
+    }
+
+    // Test 16: Clean worker shutdown lifecycle
+    checker.Stop();
+    std::wcout << L"[PASS] Priority 16: DepChecker::Stop() clean worker shutdown verified." << std::endl;
 
     std::wcout << L"[PASS] All 3 dependencies detected and versions extracted successfully!" << std::endl;
     return 0;

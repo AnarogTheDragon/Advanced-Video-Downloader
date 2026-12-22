@@ -406,7 +406,12 @@ void SendHttpResponse(SOCKET sock, int statusCode, const char* statusText, const
         hdr << bodyJson;
     }
     std::string raw = hdr.str();
-    send(sock, raw.data(), (int)raw.size(), 0);
+    size_t totalSent = 0;
+    while (totalSent < raw.size()) {
+        int sent = send(sock, raw.data() + totalSent, (int)(raw.size() - totalSent), 0);
+        if (sent <= 0) break;
+        totalSent += (size_t)sent;
+    }
 }
 
 } // namespace
@@ -505,6 +510,10 @@ bool ParseExternalArgs(const std::vector<std::wstring>& args, std::vector<Extern
 
         if (low == L"--unregister-protocol") {
             outUnregister = true;
+            continue;
+        }
+        if (low == L"--cleanup-old-exe") {
+            if (i + 1 < args.size()) ++i; // Skip PID token
             continue;
         }
 
@@ -859,18 +868,25 @@ void ExternalHttpServer::HandleClient(uintptr_t clientSocket) {
             if (headerEnd != std::string::npos) {
                 headersParsed = true;
                 std::string headersPart = rawReq.substr(0, headerEnd);
-                std::string headersLow = headersPart;
-                for (char& c : headersLow) c = (char)tolower((unsigned char)c);
-                size_t clPos = headersLow.find("content-length:");
-                if (clPos != std::string::npos) {
-                    size_t lineEnd = headersLow.find("\r\n", clPos);
-                    std::string valStr = headersLow.substr(clPos + 15, (lineEnd == std::string::npos ? headersLow.size() : lineEnd) - (clPos + 15));
-                    try {
-                        contentLen = (size_t)std::stoul(valStr);
-                    } catch (...) {
-                        contentLen = 0;
+                std::istringstream clStream(headersPart);
+                std::string clLine;
+                std::getline(clStream, clLine); // skip request line
+                while (std::getline(clStream, clLine)) {
+                    if (!clLine.empty() && clLine.back() == '\r') clLine.pop_back();
+                    size_t colon = clLine.find(':');
+                    if (colon == std::string::npos) continue;
+                    std::string hk = clLine.substr(0, colon);
+                    for (char& c : hk) c = (char)tolower((unsigned char)c);
+                    if (hk == "content-length") {
+                        std::string valStr = clLine.substr(colon + 1);
+                        try {
+                            contentLen = (size_t)std::stoul(valStr);
+                        } catch (...) {
+                            contentLen = 0;
+                        }
+                        if (contentLen > 1048576) contentLen = 1048576;
+                        break;
                     }
-                    if (contentLen > 1048576) contentLen = 1048576;
                 }
             }
         }

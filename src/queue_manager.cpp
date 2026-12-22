@@ -8,37 +8,71 @@ QueueManager::QueueManager() {
 }
 
 QueueManager::~QueueManager() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& item : m_items) {
-        if (item->status == ItemStatus::Downloading) {
-            item->isCancelled = true;
-            if (item->hProcess != NULL) {
-                if (item->processId != 0) {
-                    std::wstring killCmd = L"taskkill /F /T /PID " + std::to_wstring(item->processId);
-                    STARTUPINFOW si = { sizeof(si) };
-                    si.dwFlags = STARTF_USESHOWWINDOW;
-                    si.wShowWindow = SW_HIDE;
-                    PROCESS_INFORMATION pi = { 0 };
-                    std::vector<wchar_t> cmdBuf(killCmd.begin(), killCmd.end());
-                    cmdBuf.push_back(L'\0');
-                    if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                        WaitForSingleObject(pi.hProcess, 1000);
-                        CloseHandle(pi.hProcess);
-                        CloseHandle(pi.hThread);
-                    }
-                }
-                TerminateProcess(item->hProcess, 1);
-            }
+    Shutdown();
+}
+
+void QueueManager::TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess) {
+    if (pid != 0) {
+        std::wstring killCmd = L"taskkill /F /T /PID " + std::to_wstring(pid);
+        STARTUPINFOW si = { sizeof(si) };
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = { 0 };
+        std::vector<wchar_t> cmdBuf(killCmd.begin(), killCmd.end());
+        cmdBuf.push_back(L'\0');
+        if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 1000);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
         }
+    }
+    if (hDupProcess != NULL) {
+        TerminateProcess(hDupProcess, 1);
+        CloseHandle(hDupProcess);
     }
 }
 
+void QueueManager::Shutdown() {
+    m_shuttingDown = true;
+
+    std::vector<std::pair<DWORD, HANDLE>> toKill;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_notifyHwnd = NULL;
+        for (auto& item : m_items) {
+            if (item->status == ItemStatus::Downloading) {
+                item->isCancelled = true;
+                HANDLE hDup = NULL;
+                if (item->hProcess != NULL) {
+                    DuplicateHandle(GetCurrentProcess(), item->hProcess, GetCurrentProcess(), &hDup, PROCESS_TERMINATE, FALSE, 0);
+                }
+                if (item->processId != 0 || hDup != NULL) {
+                    toKill.emplace_back(item->processId, hDup);
+                }
+            }
+        }
+    }
+
+    // Always terminate child process trees OUTSIDE m_mutex to prevent deadlocks
+    for (auto& entry : toKill) {
+        TerminateProcessTreeExternal(entry.first, entry.second);
+    }
+
+    // Wait cleanly for detached workers to exit before destroying QueueManager members
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_workerCv.wait_for(lock, std::chrono::milliseconds(5000), [this]() { return m_activeWorkers == 0; });
+}
+
 void QueueManager::Init(HWND notifyHwnd, const std::wstring& appDir) {
-    m_notifyHwnd = notifyHwnd;
-    m_appDir = appDir;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_notifyHwnd = notifyHwnd;
+        m_appDir = appDir;
+        m_shuttingDown = false;
+    }
 
     // Ensure temp folders exist inside application folder
-    std::wstring tempDir = m_appDir + L"\\temp";
+    std::wstring tempDir = appDir + L"\\temp";
     Utils::EnsureDirectoryExists(tempDir);
     Utils::EnsureDirectoryExists(tempDir + L"\\deno");
 
@@ -82,7 +116,8 @@ void QueueManager::CleanOrphanedTempFiles() {
             }
             std::wstring entryPath = tempDir + L"\\" + fd.cFileName;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (_wcsnicmp(fd.cFileName, L"job_", 4) == 0) {
+                if (_wcsnicmp(fd.cFileName, L"job_", 4) == 0 ||
+                    _wcsnicmp(fd.cFileName, L"update_", 7) == 0) {
                     CleanJobTempDir(entryPath);
                 }
             } else {
@@ -258,8 +293,16 @@ bool QueueManager::MoveFileWithoutOverwrite(const std::wstring& sourcePath, cons
 }
 
 void QueueManager::SetMaxConcurrent(int maxConcurrent) {
-    m_maxConcurrent = (maxConcurrent < 1) ? 1 : (maxConcurrent > 8 ? 8 : maxConcurrent);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_maxConcurrent = (maxConcurrent < 1) ? 1 : (maxConcurrent > 8 ? 8 : maxConcurrent);
+    }
     ProcessQueue();
+}
+
+int QueueManager::GetMaxConcurrent() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_maxConcurrent;
 }
 
 int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer) {
@@ -321,7 +364,9 @@ void QueueManager::CancelItem(int itemId) {
                 if (item->status == ItemStatus::Downloading) {
                     item->isCancelled = true;
                     item->statusText = L"Cancelling...";
-                    hProcToKill = item->hProcess;
+                    if (item->hProcess != NULL) {
+                        DuplicateHandle(GetCurrentProcess(), item->hProcess, GetCurrentProcess(), &hProcToKill, PROCESS_TERMINATE, FALSE, 0);
+                    }
                     pidToKill = item->processId;
                     if (m_notifyHwnd) {
                         PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
@@ -340,23 +385,7 @@ void QueueManager::CancelItem(int itemId) {
     }
 
     // Kill process tree OUTSIDE the lock to prevent deadlock with UI thread or WorkerThread
-    if (pidToKill != 0) {
-        std::wstring killCmd = L"taskkill /F /T /PID " + std::to_wstring(pidToKill);
-        STARTUPINFOW si = { sizeof(si) };
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi = { 0 };
-        std::vector<wchar_t> cmdBuf(killCmd.begin(), killCmd.end());
-        cmdBuf.push_back(L'\0');
-        if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 1000);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-    }
-    if (hProcToKill != NULL) {
-        TerminateProcess(hProcToKill, 1);
-    }
+    TerminateProcessTreeExternal(pidToKill, hProcToKill);
 
     ProcessQueue();
 }
@@ -400,6 +429,8 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
     std::shared_ptr<QueueItem> target;
     HANDLE hProcToKill = NULL;
     DWORD pidToKill = 0;
+    std::wstring fullPathToDelete;
+    std::wstring jobDirToClean;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -408,9 +439,13 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
                 target = *it;
                 if (target->status == ItemStatus::Downloading) {
                     target->isCancelled = true;
-                    hProcToKill = target->hProcess;
+                    if (target->hProcess != NULL) {
+                        DuplicateHandle(GetCurrentProcess(), target->hProcess, GetCurrentProcess(), &hProcToKill, PROCESS_TERMINATE, FALSE, 0);
+                    }
                     pidToKill = target->processId;
                 }
+                fullPathToDelete = target->fullPath;
+                jobDirToClean = m_appDir + L"\\temp\\job_" + std::to_wstring(target->id);
                 m_items.erase(it);
                 m_items.shrink_to_fit();
                 break;
@@ -419,32 +454,17 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
     }
 
     // Terminate process tree OUTSIDE the lock
-    if (pidToKill != 0) {
-        std::wstring killCmd = L"taskkill /F /T /PID " + std::to_wstring(pidToKill);
-        STARTUPINFOW si = { sizeof(si) };
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi = { 0 };
-        std::vector<wchar_t> cmdBuf(killCmd.begin(), killCmd.end());
-        cmdBuf.push_back(L'\0');
-        if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 1000);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-    }
-    if (hProcToKill != NULL) {
-        TerminateProcess(hProcToKill, 1);
-    }
+    TerminateProcessTreeExternal(pidToKill, hProcToKill);
 
     if (target && deleteFileFromDisk) {
-        if (!target->fullPath.empty() && Utils::FileExists(target->fullPath)) {
-            DeleteFileW(target->fullPath.c_str());
+        if (!fullPathToDelete.empty() && Utils::FileExists(fullPathToDelete)) {
+            DeleteFileW(fullPathToDelete.c_str());
         }
     }
 
     if (target) {
-        CleanJobTempDir(m_appDir + L"\\temp\\job_" + std::to_wstring(target->id));
+        CleanJobTempDir(jobDirToClean);
+        std::lock_guard<std::mutex> lock(m_mutex);
         target->logOutput.clear();
         target->logOutput.shrink_to_fit();
     }
@@ -487,7 +507,11 @@ bool QueueManager::RenameItem(int itemId, const std::wstring& newName, std::wstr
                 std::wstring ext = Utils::GetFileExtension(item->fullPath);
                 std::wstring finalName = Utils::EnsureFileExtension(safeName, ext);
 
-                std::wstring newFullPath = item->saveDirectory + L"\\" + finalName;
+                std::wstring cleanDir = item->saveDirectory;
+                while (cleanDir.length() > 3 && (cleanDir.back() == L'\\' || cleanDir.back() == L'/')) {
+                    cleanDir.pop_back();
+                }
+                std::wstring newFullPath = cleanDir + L"\\" + finalName;
                 if (_wcsicmp(item->fullPath.c_str(), newFullPath.c_str()) == 0) {
                     item->finalFilename = finalName;
                     item->displayTitle = finalName;
@@ -535,6 +559,42 @@ bool QueueManager::RenameItem(int itemId, const std::wstring& newName, std::wstr
     return false;
 }
 
+bool QueueManager::MarkItemMissing(int itemId) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& item : m_items) {
+        if (item->id == itemId) {
+            item->status = ItemStatus::Failed;
+            item->statusText = L"Missing";
+            item->speedEtaStr = L"File Missing";
+            item->progress = 0.0f;
+            item->errorReason = L"File not found on disk";
+            if (m_notifyHwnd) {
+                PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QueueManager::UpdateCompletedItemAfterRename(int itemId, const std::wstring& newFullPath, const std::wstring& newFinalName, const std::wstring& newDisplayTitle, const std::wstring& newDateAdded) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& item : m_items) {
+        if (item->id == itemId) {
+            if (!newFullPath.empty()) item->fullPath = newFullPath;
+            if (!newFinalName.empty()) item->finalFilename = newFinalName;
+            if (!newDisplayTitle.empty()) item->displayTitle = newDisplayTitle;
+            item->status = ItemStatus::Completed;
+            item->statusText = L"Completed";
+            item->speedEtaStr = L"Done";
+            item->progress = 100.0f;
+            if (!newDateAdded.empty()) item->dateAdded = newDateAdded;
+            return true;
+        }
+    }
+    return false;
+}
+
 void QueueManager::ClearCompleted() {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto it = m_items.begin(); it != m_items.end(); ) {
@@ -549,6 +609,50 @@ void QueueManager::ClearCompleted() {
         }
     }
     m_items.shrink_to_fit();
+}
+
+QueueItemSnapshot QueueManager::MakeSnapshotLocked(const QueueItem& item) {
+    QueueItemSnapshot s;
+    s.id = item.id;
+    s.url = item.url;
+    s.customFilename = item.customFilename;
+    s.displayTitle = item.displayTitle;
+    s.finalFilename = item.finalFilename;
+    s.fullPath = item.fullPath;
+    s.referer = item.referer;
+    s.formatStr = item.formatStr;
+    s.formatCode = item.formatCode;
+    s.saveDirectory = item.saveDirectory;
+    s.sizeStr = item.sizeStr;
+    s.speedEtaStr = item.speedEtaStr;
+    s.progress = item.progress;
+    s.status = item.status;
+    s.statusText = item.statusText;
+    s.errorReason = item.errorReason;
+    s.dateAdded = item.dateAdded;
+    s.logOutput = item.logOutput;
+    return s;
+}
+
+bool QueueManager::GetItemSnapshot(int itemId, QueueItemSnapshot& outSnap) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& item : m_items) {
+        if (item->id == itemId) {
+            outSnap = MakeSnapshotLocked(*item);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<QueueItemSnapshot> QueueManager::GetAllItemSnapshots() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<QueueItemSnapshot> snaps;
+    snaps.reserve(m_items.size());
+    for (const auto& item : m_items) {
+        snaps.push_back(MakeSnapshotLocked(*item));
+    }
+    return snaps;
 }
 
 std::shared_ptr<QueueItem> QueueManager::GetItemById(int itemId) {
@@ -639,6 +743,15 @@ void QueueManager::LoadInitialHistory(const std::vector<HistoryItem>& histList) 
         item->finalFilename = h.filename;
         item->displayTitle = h.filename.empty() ? h.url : h.filename;
         item->formatStr = h.format.empty() ? L"Auto" : h.format;
+        if (_wcsicmp(item->formatStr.c_str(), L"MP4") == 0) {
+            item->formatCode = 1;
+        } else if (_wcsicmp(item->formatStr.c_str(), L"MP3") == 0) {
+            item->formatCode = 2;
+        } else if (_wcsicmp(item->formatStr.c_str(), L"Audio") == 0) {
+            item->formatCode = 3;
+        } else {
+            item->formatCode = 0;
+        }
         item->fullPath = h.fullPath;
         item->sizeStr = h.sizeStr.empty() ? L"-" : h.sizeStr;
         item->dateAdded = h.date;
@@ -671,6 +784,8 @@ void QueueManager::LoadInitialHistory(const std::vector<HistoryItem>& histList) 
 }
 
 void QueueManager::ProcessQueue() {
+    if (m_shuttingDown.load()) return;
+
     std::lock_guard<std::mutex> lock(m_mutex);
     int activeCount = 0;
     int queuedCount = 0;
@@ -682,11 +797,11 @@ void QueueManager::ProcessQueue() {
         }
     }
 
-    if (m_isPaused) {
+    if (m_isPaused || !m_componentsReady || m_shuttingDown.load()) {
         if (m_notifyHwnd) {
             PostMessageW(m_notifyHwnd, WM_AVD_QUEUE_STATE, (WPARAM)activeCount, (LPARAM)queuedCount);
         }
-        return; // When paused, allow currently downloading items to finish, but do not dispatch new ones
+        return; // Hold dispatch while paused, shutting down, or installing required components
     }
 
     while (activeCount < m_maxConcurrent) {
@@ -705,6 +820,7 @@ void QueueManager::ProcessQueue() {
         nextItem->isCancelled = false;
         activeCount++;
         if (queuedCount > 0) queuedCount--;
+        m_activeWorkers++;
 
         if (m_notifyHwnd) {
             PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)nextItem->id, 0);
@@ -733,6 +849,21 @@ void QueueManager::SetPaused(bool paused) {
 bool QueueManager::IsPaused() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_isPaused;
+}
+
+void QueueManager::SetComponentsReady(bool ready) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_componentsReady = ready;
+    }
+    if (ready) {
+        ProcessQueue();
+    }
+}
+
+bool QueueManager::AreComponentsReady() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_componentsReady;
 }
 
 int QueueManager::GetActiveCount() {
@@ -905,25 +1036,46 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
 }
 
 void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
+    struct WorkerExitGuard {
+        QueueManager* self;
+        ~WorkerExitGuard() {
+            {
+                std::lock_guard<std::mutex> lock(self->m_mutex);
+                if (self->m_activeWorkers > 0) self->m_activeWorkers--;
+            }
+            self->m_workerCv.notify_all();
+        }
+    } exitGuard{this};
+
+    std::wstring appDirCopy;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        appDirCopy = m_appDir;
+    }
+
     // 1. Safety check: Verify yt-dlp.exe, deno.exe, and ffmpeg.exe exist before doing anything
     std::wstring missing;
-    if (!Utils::CheckPrerequisites(m_appDir, missing)) {
-        item->status = ItemStatus::Failed;
-        item->statusText = L"Error: Missing prerequisites";
-        item->errorReason = L"Missing components (yt-dlp/deno/ffmpeg)";
-        item->logOutput = L"AVD Prerequisite Error:\n"
-                          L"Required component(s) are missing from both the program folder and system PATH:\n"
-                          + missing +
-                          L"\nPlease place them into the AVD folder or install them to your system PATH.\n";
-        if (m_notifyHwnd) {
-            PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+    if (!Utils::CheckPrerequisites(appDirCopy, missing)) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            item->status = ItemStatus::Failed;
+            item->statusText = L"Error: Missing prerequisites";
+            item->errorReason = L"Missing components (yt-dlp/deno/ffmpeg)";
+            item->logOutput = L"AVD Prerequisite Error:\r\n"
+                              L"Required component(s) are missing from both the program folder and system PATH:\r\n"
+                              + missing +
+                              L"\r\nClick any red component badge at the bottom to install automatically.\r\n";
+            if (m_notifyHwnd) {
+                PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+            }
         }
+        ProcessQueue();
         return;
     }
 
-    auto ytdlpComp = Utils::ResolveComponent(m_appDir, L"yt-dlp.exe");
-    auto denoComp = Utils::ResolveComponent(m_appDir, L"deno.exe");
-    auto ffmpegComp = Utils::ResolveComponent(m_appDir, L"ffmpeg.exe");
+    auto ytdlpComp = Utils::ResolveComponent(appDirCopy, L"yt-dlp.exe");
+    auto denoComp = Utils::ResolveComponent(appDirCopy, L"deno.exe");
+    auto ffmpegComp = Utils::ResolveComponent(appDirCopy, L"ffmpeg.exe");
 
     std::wstring ytdlpExe = ytdlpComp.path;
     std::wstring denoArg = denoComp.found ? (L"--js-runtimes \"deno:" + denoComp.path + L"\" ") : L"";

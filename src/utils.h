@@ -8,10 +8,15 @@ namespace Utils {
 
 // Path and file helpers
 std::wstring GetAppDir();
+std::wstring GetCurrentExePath();
 std::wstring GetParentDir(const std::wstring& path);
 bool FileExists(const std::wstring& path);
 bool DirectoryExists(const std::wstring& path);
 bool EnsureDirectoryExists(const std::wstring& path);
+void DeleteDirectoryRecursive(const std::wstring& dirPath);
+bool IsPathInsideDirectory(const std::wstring& childPath, const std::wstring& parentDir);
+bool ValidatePEExecutable(const std::wstring& filePath, bool requireX64 = false);
+bool ValidateZipFile(const std::wstring& filePath);
 std::wstring GetFileExtension(const std::wstring& path);
 std::wstring EnsureFileExtension(const std::wstring& filename, const std::wstring& ext);
 std::wstring StripFileExtension(const std::wstring& filename, const std::wstring& ext);
@@ -20,7 +25,7 @@ std::wstring GetFilenameFromPath(const std::wstring& path);
 std::wstring NormalizePath(const std::wstring& path);
 bool PathsEqual(const std::wstring& p1, const std::wstring& p2);
 std::wstring ReadTextFile(const std::wstring& filePath);
-std::wstring BrowseForFile(HWND owner, const std::wstring& filter, const std::wstring& title);
+std::wstring BrowseForFile(HWND owner, const wchar_t* filter, const std::wstring& title);
 
 // String helpers
 std::wstring Trim(const std::wstring& str);

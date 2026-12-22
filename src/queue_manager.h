@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <atomic>
 
@@ -20,6 +21,27 @@ enum class ItemStatus {
     Completed,
     Failed,
     Cancelled
+};
+
+struct QueueItemSnapshot {
+    int id = 0;
+    std::wstring url;
+    std::wstring customFilename;
+    std::wstring displayTitle;
+    std::wstring finalFilename;
+    std::wstring fullPath;
+    std::wstring referer;
+    std::wstring formatStr;
+    int formatCode = 0;
+    std::wstring saveDirectory;
+    std::wstring sizeStr = L"-";
+    std::wstring speedEtaStr = L"-";
+    float progress = 0.0f;
+    ItemStatus status = ItemStatus::Queued;
+    std::wstring statusText = L"Queued";
+    std::wstring errorReason;
+    std::wstring dateAdded;
+    std::wstring logOutput;
 };
 
 struct QueueItem {
@@ -54,8 +76,9 @@ public:
     ~QueueManager();
 
     void Init(HWND notifyHwnd, const std::wstring& appDir);
+    void Shutdown();
     void SetMaxConcurrent(int maxConcurrent);
-    int GetMaxConcurrent() const { return m_maxConcurrent; }
+    int GetMaxConcurrent() const;
 
     // Queue manipulation
     int AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer = L"");
@@ -63,12 +86,16 @@ public:
     bool RetryItem(int itemId);
     bool DeleteItem(int itemId, bool deleteFileFromDisk);
     bool RenameItem(int itemId, const std::wstring& newName, std::wstring* outErrorReason = nullptr);
+    bool MarkItemMissing(int itemId);
+    bool UpdateCompletedItemAfterRename(int itemId, const std::wstring& newFullPath, const std::wstring& newFinalName, const std::wstring& newDisplayTitle, const std::wstring& newDateAdded);
     void ClearCompleted();
 
     // Moves a staged file to saveDir without ever overwriting existing files (renaming with " (1)", " (2)", ... on conflict)
     bool MoveFileWithoutOverwrite(const std::wstring& sourcePath, const std::wstring& saveDir, const std::wstring& preferredFilename, int itemId, std::wstring& outFinalPath, std::wstring& outFinalName, DWORD* outSysError = nullptr);
 
-    // Query
+    // Query (thread-safe snapshots preferred for UI; shared_ptr APIs preserved for tests)
+    bool GetItemSnapshot(int itemId, QueueItemSnapshot& outSnap);
+    std::vector<QueueItemSnapshot> GetAllItemSnapshots();
     std::shared_ptr<QueueItem> GetItemById(int itemId);
     std::shared_ptr<QueueItem> FindExistingItemByUrl(const std::wstring& url);
     std::shared_ptr<QueueItem> FindCompletedItemByUrl(const std::wstring& url);
@@ -80,13 +107,17 @@ public:
     // Initial history
     void LoadInitialHistory(const std::vector<HistoryItem>& histList);
 
-    // Dispatcher & Pause Controller
+    // Dispatcher, Pause & Component Readiness Controller
     void ProcessQueue();
     void SetPaused(bool paused);
     bool IsPaused() const;
+    void SetComponentsReady(bool ready);
+    bool AreComponentsReady() const;
     int GetActiveCount();
 
 private:
+    static QueueItemSnapshot MakeSnapshotLocked(const QueueItem& item);
+    static void TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess);
     void WorkerThread(std::shared_ptr<QueueItem> item);
     void ParseWorkerLine(const std::wstring& line, std::shared_ptr<QueueItem> item);
     void CleanOrphanedTempFiles();
@@ -98,8 +129,12 @@ private:
     int m_maxConcurrent = 2;
     int m_nextId = 0;
     bool m_isPaused = false;
+    bool m_componentsReady = true;
+    std::atomic<bool> m_shuttingDown{false};
 
     mutable std::mutex m_mutex;
+    std::condition_variable m_workerCv;
+    int m_activeWorkers = 0;
     std::vector<std::shared_ptr<QueueItem>> m_items;
     std::vector<std::wstring> m_reservedDestPaths;
 };

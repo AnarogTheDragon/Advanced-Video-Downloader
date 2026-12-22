@@ -18,7 +18,7 @@ CardListView::~CardListView() {
     if (m_hFontSub) DeleteObject(m_hFontSub);
     if (m_hFontBadge) DeleteObject(m_hFontBadge);
     if (m_hFontButton) DeleteObject(m_hFontButton);
-    if (m_hTooltip) DestroyWindow(m_hTooltip);
+    if (m_hTooltip && IsWindow(m_hTooltip)) DestroyWindow(m_hTooltip);
 }
 
 bool CardListView::RegisterCardClass(HINSTANCE hInstance) {
@@ -104,9 +104,9 @@ void CardListView::Refresh() {
 
 void CardListView::RefreshItem(int itemId) {
     if (!m_pQueueMgr || !m_hWnd) return;
-    auto items = m_pQueueMgr->GetAllItems();
+    auto items = m_pQueueMgr->GetAllItemSnapshots();
     for (size_t i = 0; i < items.size(); ++i) {
-        if (items[i]->id == itemId) {
+        if (items[i].id == itemId) {
             RECT rcClient;
             GetClientRect(m_hWnd, &rcClient);
             int y = (int)i * m_rowHeight - m_scrollY;
@@ -221,6 +221,15 @@ LRESULT CardListView::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             }
             break;
         }
+
+        case WM_DESTROY: {
+            if (m_hTooltip && IsWindow(m_hTooltip)) {
+                DestroyWindow(m_hTooltip);
+            }
+            m_hTooltip = NULL;
+            m_hWnd = NULL;
+            return 0;
+        }
     }
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
@@ -253,13 +262,17 @@ void CardListView::UpdateScrollInfo() {
 
 void CardListView::OnVScroll(HWND hWnd, WPARAM wParam) {
     int action = LOWORD(wParam);
-    int pos = HIWORD(wParam);
+    SCROLLINFO si = { 0 };
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_TRACKPOS;
+    GetScrollInfo(hWnd, SB_VERT, &si);
+    int pos = si.nTrackPos;
 
     RECT rcClient;
     GetClientRect(hWnd, &rcClient);
     int clientH = rcClient.bottom - rcClient.top;
 
-    int totalItems = m_pQueueMgr ? (int)m_pQueueMgr->GetAllItems().size() : 0;
+    int totalItems = m_pQueueMgr ? (int)m_pQueueMgr->GetAllItemSnapshots().size() : 0;
     int totalH = totalItems * m_rowHeight + m_cardMargin;
     int maxScroll = totalH - clientH;
     if (maxScroll < 0) maxScroll = 0;
@@ -294,7 +307,7 @@ int CardListView::GetItemIndexAt(int y) {
     return -1;
 }
 
-CardButtonRects CardListView::ComputeButtonRects(const RECT& rcCard, const QueueItem& item) const {
+CardButtonRects CardListView::ComputeButtonRects(const RECT& rcCard, const QueueItemSnapshot& item) const {
     CardButtonRects r = { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} };
     int btnTop = rcCard.bottom - 28;
     int btnBottom = rcCard.bottom - 4;
@@ -335,7 +348,7 @@ CardButtonRects CardListView::ComputeButtonRects(const RECT& rcCard, const Queue
 
 CardButtonType CardListView::GetButtonAt(int itemIndex, int x, int y, RECT* outBtnRect) {
     if (!m_pQueueMgr) return CardButtonType::None;
-    auto items = m_pQueueMgr->GetAllItems();
+    auto items = m_pQueueMgr->GetAllItemSnapshots();
     if (itemIndex < 0 || itemIndex >= (int)items.size()) return CardButtonType::None;
 
     const auto& item = items[itemIndex];
@@ -345,7 +358,7 @@ CardButtonType CardListView::GetButtonAt(int itemIndex, int x, int y, RECT* outB
     int cardTop = itemIndex * m_rowHeight - m_scrollY + m_cardMargin;
     RECT rcCard = { 10, cardTop, rcClient.right - 10, cardTop + m_cardHeight };
 
-    CardButtonRects rects = ComputeButtonRects(rcCard, *item);
+    CardButtonRects rects = ComputeButtonRects(rcCard, item);
 
     POINT pt = { x, y };
     auto CheckHit = [&](const RECT& rc) {
@@ -440,12 +453,12 @@ void CardListView::UpdateButtonTooltip() {
             break;
         case CardButtonType::CancelRetry: {
             if (m_pQueueMgr) {
-                auto items = m_pQueueMgr->GetAllItems();
+                auto items = m_pQueueMgr->GetAllItemSnapshots();
                 if (m_hoverItemIdx < (int)items.size()) {
-                    auto item = items[m_hoverItemIdx];
-                    if (item->status == ItemStatus::Downloading) {
+                    const auto& item = items[m_hoverItemIdx];
+                    if (item.status == ItemStatus::Downloading) {
                         tip = L"Stop Download\nTerminates the active download process.";
-                    } else if (item->status == ItemStatus::Queued) {
+                    } else if (item.status == ItemStatus::Queued) {
                         tip = L"Cancel Download\nRemoves this pending download from the queue.";
                     } else {
                         tip = L"Retry Download\nRestarts downloading this video link from scratch.";
@@ -457,10 +470,10 @@ void CardListView::UpdateButtonTooltip() {
         }
         case CardButtonType::Delete: {
             if (m_pQueueMgr) {
-                auto items = m_pQueueMgr->GetAllItems();
+                auto items = m_pQueueMgr->GetAllItemSnapshots();
                 if (m_hoverItemIdx < (int)items.size()) {
-                    auto item = items[m_hoverItemIdx];
-                    if (item->status == ItemStatus::Completed) {
+                    const auto& item = items[m_hoverItemIdx];
+                    if (item.status == ItemStatus::Completed) {
                         tip = L"Delete File\nPermanently delete the downloaded file from disk, or remove from history.";
                     } else {
                         tip = L"Remove from List\nRemoves this entry from the list.";
@@ -527,9 +540,9 @@ void CardListView::OnLButtonUp(HWND hWnd, int x, int y) {
 
     if (clickedItem >= 0 && clickedItem == itemIdx && clickedBtn == btnType && clickedBtn != CardButtonType::None) {
         if (!m_pQueueMgr) return;
-        auto items = m_pQueueMgr->GetAllItems();
+        auto items = m_pQueueMgr->GetAllItemSnapshots();
         if (clickedItem >= (int)items.size()) return;
-        int itemId = items[clickedItem]->id;
+        int itemId = items[clickedItem].id;
 
         switch (clickedBtn) {
             case CardButtonType::Play:
@@ -542,10 +555,10 @@ void CardListView::OnLButtonUp(HWND hWnd, int x, int y) {
                 SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_RENAME, 0), (LPARAM)itemId);
                 break;
             case CardButtonType::CopyUrl: {
-                auto itm = items[clickedItem];
-                if (!itm->url.empty()) {
-                    Utils::SetClipboardTextSafe(m_hWnd, itm->url);
-                    m_copiedItemIdx = clickedItem;
+                const auto& itm = items[clickedItem];
+                if (!itm.url.empty()) {
+                    Utils::SetClipboardTextSafe(m_hWnd, itm.url);
+                    m_copiedItemId = itm.id;
                     m_copiedTime = GetTickCount();
                     InvalidateRect(m_hWnd, NULL, FALSE);
                     MessageBeep(MB_OK);
@@ -557,8 +570,8 @@ void CardListView::OnLButtonUp(HWND hWnd, int x, int y) {
                 SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_INFO, 0), (LPARAM)itemId);
                 break;
             case CardButtonType::CancelRetry: {
-                auto itm = items[clickedItem];
-                if (itm->status == ItemStatus::Downloading || itm->status == ItemStatus::Queued) {
+                const auto& itm = items[clickedItem];
+                if (itm.status == ItemStatus::Downloading || itm.status == ItemStatus::Queued) {
                     SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_CANCEL, 0), (LPARAM)itemId);
                 } else {
                     SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_RETRY, 0), (LPARAM)itemId);
@@ -581,15 +594,15 @@ void CardListView::OnLButtonDblClk(HWND, int x, int y) {
     // Make sure not double-clicking on a button
     if (GetButtonAt(itemIdx, x, y) != CardButtonType::None) return;
 
-    auto items = m_pQueueMgr->GetAllItems();
+    auto items = m_pQueueMgr->GetAllItemSnapshots();
     if (itemIdx >= (int)items.size()) return;
 
-    int itemId = items[itemIdx]->id;
-    auto item = items[itemIdx];
+    int itemId = items[itemIdx].id;
+    const auto& item = items[itemIdx];
 
-    if (item->status == ItemStatus::Completed) {
+    if (item.status == ItemStatus::Completed) {
         SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_PLAY, 0), (LPARAM)itemId);
-    } else if (item->status == ItemStatus::Failed || item->status == ItemStatus::Cancelled) {
+    } else if (item.status == ItemStatus::Failed || item.status == ItemStatus::Cancelled) {
         SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_RETRY, 0), (LPARAM)itemId);
     } else {
         SendMessageW(m_hParent, WM_COMMAND, MAKEWPARAM(IDC_CARD_INFO, 0), (LPARAM)itemId);
@@ -600,9 +613,9 @@ void CardListView::OnRButtonUp(HWND hWnd, int x, int y) {
     int itemIdx = GetItemIndexAt(y);
     if (itemIdx < 0 || !m_pQueueMgr) return;
 
-    auto items = m_pQueueMgr->GetAllItems();
+    auto items = m_pQueueMgr->GetAllItemSnapshots();
     if (itemIdx >= (int)items.size()) return;
-    int itemId = items[itemIdx]->id;
+    int itemId = items[itemIdx].id;
 
     POINT pt = { x, y };
     ClientToScreen(hWnd, &pt);
@@ -613,8 +626,8 @@ void CardListView::OnRButtonUp(HWND hWnd, int x, int y) {
     InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_COPY_URL, L"📋 Copy Video Link");
     InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
 
-    auto itm = items[itemIdx];
-    if (itm->status == ItemStatus::Completed) {
+    const auto& itm = items[itemIdx];
+    if (itm.status == ItemStatus::Completed) {
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_PLAY, L"▶ Play Video");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_OPEN, L"📁 Open Folder");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
@@ -622,11 +635,11 @@ void CardListView::OnRButtonUp(HWND hWnd, int x, int y) {
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_INFO, L"ℹ Info & Activity Log");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_DELETE, L"🗑 Delete File...");
-    } else if (itm->status == ItemStatus::Downloading) {
+    } else if (itm.status == ItemStatus::Downloading) {
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_INFO, L"ℹ Info & Activity Log");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_CANCEL, L"⏹ Stop Download");
-    } else if (itm->status == ItemStatus::Queued) {
+    } else if (itm.status == ItemStatus::Queued) {
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_CANCEL, L"⏹ Cancel");
     } else { // Failed or Cancelled
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_STRING, IDC_CARD_RETRY, L"🔄 Retry Download");
@@ -675,10 +688,10 @@ void CardListView::OnPaint(HWND hWnd) {
         return;
     }
 
-    auto items = m_pQueueMgr->GetAllItems();
+    auto items = m_pQueueMgr->GetAllItemSnapshots();
+    HFONT hOldFont = (HFONT)SelectObject(hdc, m_hFontTitle);
     if (items.empty()) {
         // Empty state watermark
-        SelectObject(hdc, m_hFontTitle);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(156, 163, 175));
         std::wstring emptyMsg = L"No downloads in queue. Paste a URL or import a .txt file above.";
@@ -686,6 +699,7 @@ void CardListView::OnPaint(HWND hWnd) {
         DrawTextW(hdc, emptyMsg.c_str(), -1, &rcMsg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         BitBlt(hdcScreen, 0, 0, clientW, clientH, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, hOldFont);
         SelectObject(hdc, hOldBmp);
         DeleteObject(hBmp);
         DeleteDC(hdc);
@@ -699,6 +713,8 @@ void CardListView::OnPaint(HWND hWnd) {
     if (lastIdx > (int)items.size()) lastIdx = (int)items.size();
 
     SetBkMode(hdc, TRANSPARENT);
+    bool isPaused = m_pQueueMgr->IsPaused();
+    bool depsReady = m_pQueueMgr->AreComponentsReady();
 
     for (int i = firstIdx; i < lastIdx; ++i) {
         const auto& item = items[i];
@@ -709,7 +725,7 @@ void CardListView::OnPaint(HWND hWnd) {
         bool isHovered = (i == m_hoverItemIdx);
 
         // 1. Draw Card Pill Background & Border
-        COLORREF cardBg = isHovered ? RGB(255, 255, 255) : RGB(255, 255, 255);
+        COLORREF cardBg = RGB(255, 255, 255);
         COLORREF cardBorder = isHovered ? RGB(148, 163, 184) : RGB(226, 232, 240);
 
         HBRUSH hCardBrush = CreateSolidBrush(cardBg);
@@ -729,7 +745,7 @@ void CardListView::OnPaint(HWND hWnd) {
         int iconY = rcCard.top + 10;
         COLORREF iconBg = RGB(238, 242, 255);
         COLORREF iconText = RGB(79, 70, 229);
-        if (item->formatCode == 2 || item->formatCode == 3) {
+        if (item.formatCode == 2 || item.formatCode == 3) {
             iconBg = RGB(254, 243, 199);
             iconText = RGB(217, 119, 6);
         }
@@ -746,7 +762,7 @@ void CardListView::OnPaint(HWND hWnd) {
         SelectObject(hdc, m_hFontBadge);
         SetTextColor(hdc, iconText);
         RECT rcIconText = { iconX, iconY, iconX + 22, iconY + 22 };
-        std::wstring iconStr = (item->formatCode == 2 || item->formatCode == 3) ? L"♪" : L"▶";
+        std::wstring iconStr = (item.formatCode == 2 || item.formatCode == 3) ? L"♪" : L"▶";
         DrawTextW(hdc, iconStr.c_str(), -1, &rcIconText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // 3. Format Badge Pill
@@ -764,35 +780,40 @@ void CardListView::OnPaint(HWND hWnd) {
 
         SelectObject(hdc, m_hFontBadge);
         SetTextColor(hdc, RGB(51, 65, 85));
-        DrawTextW(hdc, item->formatStr.c_str(), -1, &rcFmtBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, item.formatStr.c_str(), -1, &rcFmtBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // 4. Status Badge Pill
         COLORREF stBg = RGB(241, 245, 249);
         COLORREF stBorder = RGB(203, 213, 225);
         COLORREF stText = RGB(71, 85, 105);
 
-        std::wstring statusLabel = item->statusText;
+        std::wstring statusLabel = item.statusText;
 
-        if (item->status == ItemStatus::Completed) {
+        if (item.status == ItemStatus::Completed) {
             stBg = RGB(220, 252, 231);
             stBorder = RGB(134, 239, 172);
             stText = RGB(21, 128, 61);
-        } else if (item->status == ItemStatus::Downloading) {
+        } else if (item.status == ItemStatus::Downloading) {
             stBg = RGB(219, 234, 254);
             stBorder = RGB(147, 197, 253);
             stText = RGB(29, 78, 216);
-        } else if (item->status == ItemStatus::Queued) {
-            if (m_pQueueMgr && m_pQueueMgr->IsPaused()) {
+        } else if (item.status == ItemStatus::Queued) {
+            if (!depsReady) {
+                statusLabel = L"Setup...";
+                stBg = RGB(219, 234, 254);
+                stBorder = RGB(147, 197, 253);
+                stText = RGB(29, 78, 216);
+            } else if (isPaused) {
                 statusLabel = L"⏸ Paused";
                 stBg = RGB(254, 243, 199);
                 stBorder = RGB(253, 230, 138);
                 stText = RGB(180, 83, 9);
             }
-        } else if (item->status == ItemStatus::Failed) {
+        } else if (item.status == ItemStatus::Failed) {
             stBg = RGB(254, 226, 226);
             stBorder = RGB(252, 165, 165);
             stText = RGB(185, 28, 28);
-        } else if (item->status == ItemStatus::Cancelled) {
+        } else if (item.status == ItemStatus::Cancelled) {
             stBg = RGB(254, 243, 199);
             stBorder = RGB(253, 230, 138);
             stText = RGB(180, 83, 9);
@@ -818,11 +839,11 @@ void CardListView::OnPaint(HWND hWnd) {
         SelectObject(hdc, m_hFontTitle);
         SetTextColor(hdc, RGB(15, 23, 42));
         RECT rcTitle = { iconX + 30, rcCard.top + 10, rcStatusBadge.left - 10, rcCard.top + 28 };
-        std::wstring title = item->displayTitle.empty() ? item->url : item->displayTitle;
-        DrawTextW(hdc, title.c_str(), -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        std::wstring title = item.displayTitle.empty() ? item.url : item.displayTitle;
+        DrawTextW(hdc, title.c_str(), -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // 6. Middle Section: Progress Bar or Status Summary
-        if (item->status == ItemStatus::Downloading) {
+        if (item.status == ItemStatus::Downloading) {
             int pbLeft = rcCard.left + 14;
             int pbTop = rcCard.top + 36;
             int pbWidth = (rcCard.right - rcCard.left) - 270;
@@ -833,7 +854,7 @@ void CardListView::OnPaint(HWND hWnd) {
             FillRect(hdc, &rcTrack, hTrackBrush);
             DeleteObject(hTrackBrush);
 
-            float pct = item->progress;
+            float pct = item.progress;
             if (pct < 0.0f) pct = 0.0f;
             if (pct > 100.0f) pct = 100.0f;
             int fillW = (int)(pbWidth * (pct / 100.0f));
@@ -847,49 +868,61 @@ void CardListView::OnPaint(HWND hWnd) {
             // Stats text right of progress bar
             wchar_t pctBuf[64];
             swprintf_s(pctBuf, L"%.1f%%", pct);
-            std::wstring statsStr = std::wstring(pctBuf) + L"  •  " + item->speedEtaStr + L"  •  " + item->sizeStr;
+            std::wstring statsStr = std::wstring(pctBuf) + L"  •  " + item.speedEtaStr + L"  •  " + item.sizeStr;
 
             SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(71, 85, 105));
             RECT rcStats = { rcTrack.right + 12, pbTop - 4, rcCard.right - 12, pbTop + 14 };
-            DrawTextW(hdc, statsStr.c_str(), -1, &rcStats, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if (item->status == ItemStatus::Completed) {
+            DrawTextW(hdc, statsStr.c_str(), -1, &rcStats, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        } else if (item.status == ItemStatus::Completed) {
             SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(71, 85, 105));
-            std::wstring compText = L"✔ Complete  •  Size: " + item->sizeStr + L"  •  Path: " + item->fullPath;
+            std::wstring compText = L"✔ Complete  •  Size: " + item.sizeStr + L"  •  Path: " + item.fullPath;
             RECT rcSub = { rcCard.left + 14, rcCard.top + 33, rcCard.right - 14, rcCard.top + 51 };
-            DrawTextW(hdc, compText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if (item->status == ItemStatus::Failed) {
+            DrawTextW(hdc, compText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        } else if (item.status == ItemStatus::Failed) {
             SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(220, 38, 38));
-            std::wstring failText = L"⚠ " + (item->statusText == L"Missing" ? L"File not found on disk (moved or deleted outside AVD)" : item->statusText);
+            std::wstring failText = L"⚠ " + (item.statusText == L"Missing" ? L"File not found on disk (moved or deleted outside AVD)" : item.statusText);
             RECT rcSub = { rcCard.left + 14, rcCard.top + 33, rcCard.right - 14, rcCard.top + 51 };
-            DrawTextW(hdc, failText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else if (item->status == ItemStatus::Queued) {
+            DrawTextW(hdc, failText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        } else if (item.status == ItemStatus::Queued) {
             SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(100, 116, 139));
             std::wstring qText;
-            if (m_pQueueMgr && m_pQueueMgr->IsPaused()) {
-                qText = L"⏸ Queue paused  •  Click Resume to start  •  " + item->url;
+            if (!depsReady) {
+                qText = L"⬇ Installing required components... Download will start automatically  •  " + item.url;
+            } else if (isPaused) {
+                qText = L"⏸ Queue paused  •  Click Resume to start  •  " + item.url;
             } else {
-                qText = L"⏳ In queue  •  Waiting for slot  •  " + item->url;
+                qText = L"⏳ In queue  •  Waiting for slot  •  " + item.url;
             }
             RECT rcSub = { rcCard.left + 14, rcCard.top + 33, rcCard.right - 14, rcCard.top + 51 };
-            DrawTextW(hdc, qText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(hdc, qText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
             SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(148, 163, 184));
             std::wstring cText = L"⏹ Cancelled by user";
             RECT rcSub = { rcCard.left + 14, rcCard.top + 33, rcCard.right - 14, rcCard.top + 51 };
-            DrawTextW(hdc, cText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(hdc, cText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+
+        // Compute Action buttons layout first so date/URL clips cleanly without overlap
+        CardButtonRects rects = ComputeButtonRects(rcCard, item);
+        int leftMostBtn = rcCard.right - 10;
+        for (const RECT* pR : { &rects.rcDelete, &rects.rcCancelRetry, &rects.rcInfo, &rects.rcCopyUrl, &rects.rcRename, &rects.rcOpen, &rects.rcPlay }) {
+            if (!IsRectEmpty(pR) && pR->left < leftMostBtn) {
+                leftMostBtn = pR->left;
+            }
         }
 
         // 7. Bottom Section: Date & URL on left
         SelectObject(hdc, m_hFontSub);
         SetTextColor(hdc, RGB(148, 163, 184));
-        RECT rcDate = { rcCard.left + 14, rcCard.bottom - 26, rcCard.left + 350, rcCard.bottom - 6 };
-        std::wstring dateUrl = item->dateAdded + L"   " + item->url;
-        DrawTextW(hdc, dateUrl.c_str(), -1, &rcDate, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        int dateRight = (std::max)((int)rcCard.left + 60, leftMostBtn - 12);
+        RECT rcDate = { rcCard.left + 14, rcCard.bottom - 26, dateRight, rcCard.bottom - 6 };
+        std::wstring dateUrl = item.dateAdded + L"   " + item.url;
+        DrawTextW(hdc, dateUrl.c_str(), -1, &rcDate, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // 8. Action Buttons on Bottom Right
         auto DrawCardButton = [&](CardButtonType type, const RECT& rcBtn, const std::wstring& label, bool enabled) {
@@ -932,21 +965,18 @@ void CardListView::OnPaint(HWND hWnd) {
             DrawTextW(hdc, label.c_str(), -1, &rcText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         };
 
-        // Action buttons layout
-        CardButtonRects rects = ComputeButtonRects(rcCard, *item);
-
         // Delete / Remove
         if (!IsRectEmpty(&rects.rcDelete)) {
-            std::wstring delLabel = (item->status == ItemStatus::Completed) ? L"🗑 Delete" : L"🗑 Remove";
+            std::wstring delLabel = (item.status == ItemStatus::Completed) ? L"🗑 Delete" : L"🗑 Remove";
             DrawCardButton(CardButtonType::Delete, rects.rcDelete, delLabel, true);
         }
 
         // Cancel / Retry / Stop
         if (!IsRectEmpty(&rects.rcCancelRetry)) {
             std::wstring crLabel = L"⏹ Cancel";
-            if (item->status == ItemStatus::Downloading) {
+            if (item.status == ItemStatus::Downloading) {
                 crLabel = L"⏹ Stop";
-            } else if (item->status == ItemStatus::Failed || item->status == ItemStatus::Cancelled) {
+            } else if (item.status == ItemStatus::Failed || item.status == ItemStatus::Cancelled) {
                 crLabel = L"🔄 Retry";
             }
             DrawCardButton(CardButtonType::CancelRetry, rects.rcCancelRetry, crLabel, true);
@@ -959,7 +989,7 @@ void CardListView::OnPaint(HWND hWnd) {
 
         // Copy Link
         if (!IsRectEmpty(&rects.rcCopyUrl)) {
-            bool isCopied = (m_copiedItemIdx == i && (GetTickCount() - m_copiedTime) < 1800);
+            bool isCopied = (m_copiedItemId == item.id && (GetTickCount() - m_copiedTime) < 1800);
             DrawCardButton(CardButtonType::CopyUrl, rects.rcCopyUrl, isCopied ? L"✔ Copied" : L"📋 Copy", true);
         }
 
@@ -980,6 +1010,7 @@ void CardListView::OnPaint(HWND hWnd) {
     }
 
     BitBlt(hdcScreen, 0, 0, clientW, clientH, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, hOldFont);
     SelectObject(hdc, hOldBmp);
     DeleteObject(hBmp);
     DeleteDC(hdc);
