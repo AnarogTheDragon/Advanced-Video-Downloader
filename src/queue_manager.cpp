@@ -4,6 +4,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cwctype>
+#include <map>
 
 namespace {
 
@@ -326,6 +327,258 @@ bool QueueManager::ProbeFileMediaInfo(const std::wstring& filePath, int formatCo
     return true;
 }
 
+std::wstring QueueManager::StripStagingAutonumberPrefix(const std::wstring& filename) {
+    // Matches staging prefix "avd00001_" (9 chars: "avd" + 5 digits + "_")
+    if (filename.size() > 9 &&
+        filename[0] == L'a' && filename[1] == L'v' && filename[2] == L'd' &&
+        iswdigit(filename[3]) && iswdigit(filename[4]) && iswdigit(filename[5]) &&
+        iswdigit(filename[6]) && iswdigit(filename[7]) && filename[8] == L'_') {
+        return filename.substr(9);
+    }
+    return filename;
+}
+
+std::vector<std::wstring> QueueManager::BuildMultiFilePreferredNames(const std::vector<std::wstring>& stagedFilenames, const std::wstring& safeCustomBase, int formatCode) {
+    std::vector<std::wstring> result;
+    if (stagedFilenames.empty()) return result;
+
+    struct NameParts {
+        std::wstring stem;
+        std::wstring stemLower;
+        std::wstring ext;
+    };
+
+    std::vector<NameParts> parts;
+    parts.reserve(stagedFilenames.size());
+    std::map<std::wstring, int> stemCounts;
+
+    for (const auto& staged : stagedFilenames) {
+        std::wstring fname = Utils::GetFilenameFromPath(staged);
+        std::wstring ext = Utils::GetFileExtension(fname);
+        if (ext.empty()) {
+            ext = (formatCode == 2) ? L".mp3" : L".mp4";
+        }
+
+        std::wstring stem;
+        if (!safeCustomBase.empty()) {
+            stem = Utils::StripFileExtension(safeCustomBase, ext);
+        } else {
+            std::wstring cleanName = StripStagingAutonumberPrefix(fname);
+            stem = Utils::StripFileExtension(cleanName, ext);
+        }
+        stem = Utils::Trim(stem);
+        while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' ')) {
+            stem.pop_back();
+        }
+        if (stem.empty()) {
+            stem = L"video";
+        }
+
+        std::wstring stemLower = stem;
+        for (wchar_t& c : stemLower) c = towlower(c);
+
+        stemCounts[stemLower]++;
+        parts.push_back({ stem, stemLower, ext });
+    }
+
+    // If yt-dlp synthesized identical-base " #1", " #2", ... suffixes (common on multi-video X/Twitter posts),
+    // normalize them to uniform " (1)", " (2)" numbering so filenames stay consistent across all sites
+    if (parts.size() >= 2 && safeCustomBase.empty()) {
+        std::vector<std::wstring> strippedBases;
+        strippedBases.reserve(parts.size());
+        bool allHadHashIndex = true;
+        for (const auto& p : parts) {
+            size_t hashPos = p.stem.rfind(L" #");
+            if (hashPos == std::wstring::npos || hashPos == 0) {
+                allHadHashIndex = false;
+                break;
+            }
+            int idxVal = 0;
+            if (!ParsePositiveInt(p.stem.substr(hashPos + 2), idxVal)) {
+                allHadHashIndex = false;
+                break;
+            }
+            std::wstring base = Utils::Trim(p.stem.substr(0, hashPos));
+            while (!base.empty() && (base.back() == L'.' || base.back() == L' ')) {
+                base.pop_back();
+            }
+            if (base.empty()) {
+                allHadHashIndex = false;
+                break;
+            }
+            strippedBases.push_back(base);
+        }
+
+        if (allHadHashIndex && strippedBases.size() == parts.size()) {
+            std::wstring firstBaseLower = strippedBases[0];
+            for (wchar_t& c : firstBaseLower) c = towlower(c);
+            bool allSameBase = true;
+            for (size_t i = 1; i < strippedBases.size(); ++i) {
+                std::wstring bLow = strippedBases[i];
+                for (wchar_t& c : bLow) c = towlower(c);
+                if (bLow != firstBaseLower) {
+                    allSameBase = false;
+                    break;
+                }
+            }
+            if (allSameBase) {
+                stemCounts.clear();
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    parts[i].stem = strippedBases[i];
+                    parts[i].stemLower = firstBaseLower;
+                    stemCounts[firstBaseLower]++;
+                }
+            }
+        }
+    }
+
+    result.reserve(parts.size());
+    if (parts.size() == 1) {
+        result.push_back(parts[0].stem + parts[0].ext);
+        return result;
+    }
+
+    std::map<std::wstring, int> groupNextIndex;
+    for (const auto& p : parts) {
+        if (stemCounts[p.stemLower] >= 2) {
+            int idx = ++groupNextIndex[p.stemLower];
+            result.push_back(p.stem + L" (" + std::to_wstring(idx) + L")" + p.ext);
+        } else {
+            result.push_back(p.stem + p.ext);
+        }
+    }
+    return result;
+}
+
+std::wstring QueueManager::FormatYtDlpErrorReason(const std::wstring& line) {
+    if (line.find(L"Unsupported URL") != std::wstring::npos || line.find(L"is not a valid URL") != std::wstring::npos) {
+        return L"Unsupported site/link";
+    }
+    if (line.find(L"429") != std::wstring::npos || line.find(L"Too Many Requests") != std::wstring::npos) {
+        return L"Blocked (HTTP 429: Rate limited)";
+    }
+    if (line.find(L"403") != std::wstring::npos || line.find(L"Forbidden") != std::wstring::npos) {
+        return L"Blocked (HTTP 403: Forbidden)";
+    }
+    if (line.find(L"404") != std::wstring::npos || line.find(L"Not Found") != std::wstring::npos) {
+        return L"Video Not Found (404)";
+    }
+    if (line.find(L"503") != std::wstring::npos || line.find(L"500") != std::wstring::npos) {
+        return L"Server Down / Unavailable";
+    }
+    if (line.find(L"getaddrinfo failed") != std::wstring::npos ||
+        line.find(L"Connection reset") != std::wstring::npos ||
+        line.find(L"timed out") != std::wstring::npos ||
+        line.find(L"Network is unreachable") != std::wstring::npos) {
+        return L"Connection lost / Network error";
+    }
+    if (line.find(L"No video could be found") != std::wstring::npos) {
+        return L"No video found (post may be NSFW/age-restricted or require login)";
+    }
+    if (line.find(L"NSFW") != std::wstring::npos ||
+        line.find(L"age-restricted") != std::wstring::npos ||
+        line.find(L"confirm your age") != std::wstring::npos ||
+        line.find(L"login required") != std::wstring::npos ||
+        line.find(L"Private video") != std::wstring::npos ||
+        line.find(L"Sign in") != std::wstring::npos) {
+        return L"Private / Age-restricted media (login required)";
+    }
+    if (line.find(L"No video formats") != std::wstring::npos) {
+        return L"No video formats found";
+    }
+
+    size_t errPos = line.find(L"ERROR:");
+    std::wstring msg = (errPos != std::wstring::npos) ? Utils::Trim(line.substr(errPos + 6)) : Utils::Trim(line);
+
+    // Strip noisy "[extractor] <video_id>: " prefix so the actual error text is readable
+    if (!msg.empty() && msg[0] == L'[') {
+        size_t closeBracket = msg.find(L']');
+        if (closeBracket != std::wstring::npos && closeBracket + 1 < msg.size()) {
+            std::wstring rest = Utils::Trim(msg.substr(closeBracket + 1));
+            size_t colonSpace = rest.find(L": ");
+            if (colonSpace != std::wstring::npos && colonSpace > 0 && colonSpace < 48) {
+                std::wstring maybeId = rest.substr(0, colonSpace);
+                if (maybeId.find(L' ') == std::wstring::npos) {
+                    rest = Utils::Trim(rest.substr(colonSpace + 2));
+                }
+            }
+            if (!rest.empty()) msg = rest;
+        }
+    }
+
+    if (msg.length() > 160) {
+        msg = msg.substr(0, 157) + L"...";
+    }
+    return msg;
+}
+
+bool QueueManager::IsAuthOrRestrictionFailure(const std::wstring& logOutput, const std::wstring& errorReason) {
+    std::wstring combined = logOutput + L"\n" + errorReason;
+    std::wstring low = combined;
+    for (wchar_t& c : low) c = towlower(c);
+
+    // HARD EXCLUSIONS: Never retry with cookies on rate limits, unsupported URLs, or network/server outages
+    // (retrying with cookies on 429/rate-limit risks flagging the user's account as a bot)
+    const wchar_t* exclusions[] = {
+        L"http error 429",
+        L"too many requests",
+        L"rate limit",
+        L"rate-limit",
+        L"unsupported url",
+        L"is not a valid url",
+        L"getaddrinfo failed",
+        L"connection reset",
+        L"timed out",
+        L"network is unreachable",
+        L"http error 500",
+        L"http error 502",
+        L"http error 503",
+        L"http error 504"
+    };
+    for (const wchar_t* ex : exclusions) {
+        if (low.find(ex) != std::wstring::npos) {
+            return false;
+        }
+    }
+
+    // AUTH / RESTRICTION INDICATORS (X/Twitter NSFW & protected tweets, Bluesky, YouTube age/members, Patreon, etc.)
+    const wchar_t* indicators[] = {
+        L"no video could be found in this tweet",
+        L"nsfw",
+        L"age-restricted",
+        L"age restricted",
+        L"confirm your age",
+        L"sign in to confirm",
+        L"sign in",
+        L"login required",
+        L"must be logged in",
+        L"log in to view",
+        L"requires authentication",
+        L"authentication required",
+        L"use --cookies",
+        L"cookies are needed",
+        L"private video",
+        L"members-only",
+        L"members only",
+        L"subscribers-only",
+        L"protected tweets",
+        L"tweets are protected",
+        L"only available for registered users",
+        L"inappropriate for some users",
+        L"sensitive content",
+        L"http error 401",
+        L"unauthorized",
+        L"http error 403",
+        L"403: forbidden"
+    };
+    for (const wchar_t* ind : indicators) {
+        if (low.find(ind) != std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 QueueManager::QueueManager() {
 }
 
@@ -404,6 +657,7 @@ void QueueManager::Shutdown() {
     }
 
     // Always terminate child process trees OUTSIDE m_mutex to prevent deadlocks
+    m_cookieCv.notify_all();
     for (auto& entry : toKill) {
         TerminateProcessTreeExternal(entry.pid, entry.hProc, entry.hJob);
     }
@@ -575,21 +829,49 @@ bool QueueManager::MoveFileWithoutOverwrite(const std::wstring& sourcePath, cons
         }
     }
 
-    // Enforce MAX_PATH headroom so suffix " (999)" + ext always fits safely
+    // Detect optional trailing sequence suffix " (N)" (1..999) so multi-video names like
+    // "Title (1).mp4" preserve their index under MAX_PATH clamping and increment cleanly on collision
+    std::wstring baseStem = stem;
+    int explicitNum = 0;
+    if (stem.size() >= 4 && stem.back() == L')') {
+        size_t openPos = stem.rfind(L" (");
+        if (openPos != std::wstring::npos && openPos > 0) {
+            std::wstring numPart = stem.substr(openPos + 2, stem.size() - openPos - 3);
+            int parsed = 0;
+            if (ParsePositiveInt(numPart, parsed) && parsed >= 1 && parsed <= 999) {
+                baseStem = stem.substr(0, openPos);
+                while (!baseStem.empty() && (baseStem.back() == L'.' || baseStem.back() == L' ')) {
+                    baseStem.pop_back();
+                }
+                if (!baseStem.empty()) {
+                    explicitNum = parsed;
+                } else {
+                    baseStem = stem;
+                }
+            }
+        }
+    }
+
+    // Enforce MAX_PATH headroom so suffix " (999)" + ext always fits safely without truncating "(1)"
     size_t overhead = cleanSaveDir.length() + 1 + ext.length() + 10;
     size_t maxStemLen = (overhead < 248) ? (248 - overhead) : 16;
-    if (stem.length() > maxStemLen) {
-        stem = stem.substr(0, maxStemLen);
-        while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' ')) {
-            stem.pop_back();
+    if (baseStem.length() > maxStemLen) {
+        baseStem = baseStem.substr(0, maxStemLen);
+        while (!baseStem.empty() && (baseStem.back() == L'.' || baseStem.back() == L' ')) {
+            baseStem.pop_back();
         }
-        if (stem.empty()) stem = L"video";
+        if (baseStem.empty()) baseStem = L"video";
     }
 
     for (int suffix = 0; suffix <= 10000; ++suffix) {
-        std::wstring candidateName = (suffix == 0)
-                                     ? (stem + ext)
-                                     : (stem + L" (" + std::to_wstring(suffix) + L")" + ext);
+        std::wstring candidateName;
+        if (explicitNum > 0) {
+            candidateName = baseStem + L" (" + std::to_wstring(explicitNum + suffix) + L")" + ext;
+        } else {
+            candidateName = (suffix == 0)
+                            ? (baseStem + ext)
+                            : (baseStem + L" (" + std::to_wstring(suffix) + L")" + ext);
+        }
         std::wstring candidatePath = cleanSaveDir + L"\\" + candidateName;
 
         if (GetFileAttributesW(candidatePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -655,7 +937,7 @@ int QueueManager::GetMaxConcurrent() const {
     return m_maxConcurrent;
 }
 
-int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer) {
+int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer, const std::string& sessionCookiesNetscape, bool hadInvalidOrExpiredCookies) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_nextId++;
 
@@ -667,6 +949,9 @@ int QueueManager::AddItem(const std::wstring& url, const std::wstring& customFil
     item->isAudioOnly = (formatCode == 2 || formatCode == 3);
     item->saveDirectory = saveDir;
     item->referer = referer;
+    item->sessionCookiesNetscape = sessionCookiesNetscape;
+    item->hadInvalidOrExpiredCookies = hadInvalidOrExpiredCookies;
+    item->cookieRetryAttempted = false;
     item->dateAdded = Utils::GetCurrentDateTimeString();
     item->status = ItemStatus::Queued;
     item->statusText = L"Queued";
@@ -730,6 +1015,9 @@ void QueueManager::CancelItem(int itemId) {
                     item->status = ItemStatus::Cancelled;
                     item->statusText = L"Canceled";
                     item->isCancelled = true;
+                    std::fill(item->sessionCookiesNetscape.begin(), item->sessionCookiesNetscape.end(), '\0');
+                    item->sessionCookiesNetscape.clear();
+                    item->sessionCookiesNetscape.shrink_to_fit();
                     if (m_notifyHwnd) {
                         PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
                     }
@@ -740,6 +1028,7 @@ void QueueManager::CancelItem(int itemId) {
     }
 
     // Kill process tree OUTSIDE the lock to prevent deadlock with UI thread or WorkerThread
+    m_cookieCv.notify_all();
     TerminateProcessTreeExternal(pidToKill, hProcToKill, hJobToKill);
 
     ProcessQueue();
@@ -758,6 +1047,14 @@ bool QueueManager::RetryItem(int itemId) {
                 item->statusText = L"Queued";
                 item->errorReason.clear();
                 item->mediaInfo.clear();
+                item->partLabel.clear();
+                item->playlistIndex = 0;
+                item->playlistCount = 0;
+                item->stagedFiles.clear();
+                // Safety: manual Retry NEVER reuses previously supplied session cookies
+                std::fill(item->sessionCookiesNetscape.begin(), item->sessionCookiesNetscape.end(), '\0');
+                item->sessionCookiesNetscape.clear();
+                item->sessionCookiesNetscape.shrink_to_fit();
                 item->isAudioOnly = (item->formatCode == 2 || item->formatCode == 3);
                 item->progress = 0.0f;
                 item->sizeStr = L"-";
@@ -815,6 +1112,7 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
     }
 
     // Terminate process tree OUTSIDE the lock
+    m_cookieCv.notify_all();
     TerminateProcessTreeExternal(pidToKill, hProcToKill, hJobToKill);
 
     if (target && deleteFileFromDisk) {
@@ -828,6 +1126,9 @@ bool QueueManager::DeleteItem(int itemId, bool deleteFileFromDisk) {
         std::lock_guard<std::mutex> lock(m_mutex);
         target->logOutput.clear();
         target->logOutput.shrink_to_fit();
+        std::fill(target->sessionCookiesNetscape.begin(), target->sessionCookiesNetscape.end(), '\0');
+        target->sessionCookiesNetscape.clear();
+        target->sessionCookiesNetscape.shrink_to_fit();
     }
 
     ProcessQueue();
@@ -888,6 +1189,7 @@ bool QueueManager::RenameItem(int itemId, const std::wstring& newName, std::wstr
                     item->fullPath = newFullPath;
                     item->finalFilename = finalName;
                     item->displayTitle = finalName;
+                    item->partLabel.clear();
                     return true;
                 } else {
                     DWORD err = GetLastError();
@@ -984,6 +1286,7 @@ QueueItemSnapshot QueueManager::MakeSnapshotLocked(const QueueItem& item) {
     s.formatStr = item.formatStr;
     s.formatCode = item.formatCode;
     s.mediaInfo = item.mediaInfo;
+    s.partLabel = item.partLabel;
     s.isAudioOnly = item.isAudioOnly;
     s.saveDirectory = item.saveDirectory;
     s.sizeStr = item.sizeStr;
@@ -1166,11 +1469,11 @@ void QueueManager::ProcessQueue() {
         }
     }
 
-    if (m_isPaused || !m_componentsReady || m_shuttingDown.load()) {
+    if (m_isPaused || !m_componentsReady || m_shuttingDown.load() || m_cookieDownloadActive) {
         if (m_notifyHwnd) {
             PostMessageW(m_notifyHwnd, WM_AVD_QUEUE_STATE, (WPARAM)activeCount, (LPARAM)queuedCount);
         }
-        return; // Hold dispatch while paused, shutting down, or installing required components
+        return; // Hold dispatch while paused, shutting down, installing components, or running an active cookie download
     }
 
     while (activeCount < m_maxConcurrent) {
@@ -1246,13 +1549,85 @@ int QueueManager::GetActiveCount() {
     return active;
 }
 
+void QueueManager::SetCookieCooldownMs(int cooldownMs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_cookieCooldownMs = (cooldownMs < 0) ? 0 : (cooldownMs > 60000 ? 60000 : cooldownMs);
+}
+
+int QueueManager::GetCookieCooldownMs() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_cookieCooldownMs;
+}
+
+bool QueueManager::IsCookieDownloadActive() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_cookieDownloadActive;
+}
+
+bool QueueManager::AcquireCookieSessionSlot(const std::shared_ptr<QueueItem>& item) {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    while (true) {
+        if (m_shuttingDown.load() || (item && item->isCancelled.load())) {
+            return false;
+        }
+
+        // 1. Strictly serialize cookie-authenticated downloads (max 1 at a time regardless of Parallel setting)
+        if (m_cookieDownloadActive) {
+            if (item) {
+                item->statusText = L"Cooldown";
+                item->speedEtaStr = L"Waiting for active session download to finish...";
+                if (m_notifyHwnd) {
+                    PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
+                }
+            }
+            m_cookieCv.wait_for(lock, std::chrono::milliseconds(500), [this, &item]() {
+                return m_shuttingDown.load() || (item && item->isCancelled.load()) || !m_cookieDownloadActive;
+            });
+            continue;
+        }
+
+        // 2. Enforce anti-bot cooldown delay (default 5 seconds) after the previous cookie download finished
+        auto now = std::chrono::steady_clock::now();
+        if (m_cookieCooldownMs > 0 && now < m_nextCookieAllowedTime) {
+            auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(m_nextCookieAllowedTime - now).count();
+            int remSec = (int)((remMs + 999) / 1000);
+            if (remSec < 1) remSec = 1;
+            if (item) {
+                item->statusText = L"Cooldown";
+                item->speedEtaStr = L"Session cooldown: " + std::to_wstring(remSec) + L"s (anti-bot safety)";
+                if (m_notifyHwnd) {
+                    PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
+                }
+            }
+            auto waitStep = (remMs < 500) ? std::chrono::milliseconds(remMs) : std::chrono::milliseconds(500);
+            m_cookieCv.wait_for(lock, waitStep, [this, &item]() {
+                return m_shuttingDown.load() || (item && item->isCancelled.load());
+            });
+            continue;
+        }
+
+        // 3. Slot free & cooldown elapsed: claim exclusive cookie download slot
+        m_cookieDownloadActive = true;
+        return true;
+    }
+}
+
+void QueueManager::ReleaseCookieSessionSlot() {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cookieDownloadActive = false;
+        m_nextCookieAllowedTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_cookieCooldownMs);
+    }
+    m_cookieCv.notify_all();
+}
+
 void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<QueueItem> item) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     // Only log non-progress, non-internal-meta lines to keep log clean and bounded
     // Memory protection: Cap in-memory log to 16KB with sliding window trimming
     bool isProgressLine = (line.find(L"[download]") != std::wstring::npos && line.find(L"%") != std::wstring::npos && line.find(L"100%") == std::wstring::npos);
-    bool isInternalMeta = (line.find(L"[AVD_META] ") != std::wstring::npos);
+    bool isInternalMeta = (line.find(L"[AVD_META] ") != std::wstring::npos || line.find(L"[AVD_PL] ") != std::wstring::npos);
     if (!isProgressLine && !isInternalMeta) {
         if (item->logOutput.size() > 16384) {
             std::wstring header = item->logOutput.substr(0, 2048);
@@ -1273,33 +1648,40 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
 
     // Check error lines:
     // e.g. ERROR: Unsupported URL: https://...
-    // e.g. ERROR: [youtube] ...: HTTP Error 429: Too Many Requests
-    // e.g. ERROR: ...: HTTP Error 403: Forbidden
+    // e.g. ERROR: [twitter] 2135023421238939786: No video could be found in this tweet
     if (line.find(L"ERROR:") != std::wstring::npos) {
-        if (line.find(L"Unsupported URL") != std::wstring::npos || line.find(L"is not a valid URL") != std::wstring::npos) {
-            item->errorReason = L"Unsupported site/link";
-        } else if (line.find(L"429") != std::wstring::npos || line.find(L"Too Many Requests") != std::wstring::npos) {
-            item->errorReason = L"Blocked (HTTP 429: Rate limited)";
-        } else if (line.find(L"403") != std::wstring::npos || line.find(L"Forbidden") != std::wstring::npos) {
-            item->errorReason = L"Blocked (HTTP 403: Forbidden)";
-        } else if (line.find(L"404") != std::wstring::npos || line.find(L"Not Found") != std::wstring::npos) {
-            item->errorReason = L"Video Not Found (404)";
-        } else if (line.find(L"503") != std::wstring::npos || line.find(L"500") != std::wstring::npos) {
-            item->errorReason = L"Server Down / Unavailable";
-        } else if (line.find(L"getaddrinfo failed") != std::wstring::npos ||
-                   line.find(L"Connection reset") != std::wstring::npos ||
-                   line.find(L"timed out") != std::wstring::npos ||
-                   line.find(L"Network is unreachable") != std::wstring::npos) {
-            item->errorReason = L"Connection lost / Network error";
-        } else if (line.find(L"Private video") != std::wstring::npos || line.find(L"Sign in") != std::wstring::npos) {
-            item->errorReason = L"Private / Restricted media";
-        } else if (line.find(L"No video formats") != std::wstring::npos) {
-            item->errorReason = L"No video formats found";
-        } else {
-            size_t errPos = line.find(L"ERROR:");
-            std::wstring shortErr = Utils::Trim(line.substr(errPos + 6));
-            if (shortErr.length() > 35) shortErr = shortErr.substr(0, 32) + L"...";
-            item->errorReason = shortErr;
+        item->errorReason = FormatYtDlpErrorReason(line);
+    }
+
+    // Check multi-video playlist progress: "[AVD_PL] 1/2" or "[download] Downloading item 1 of 2"
+    // Shown via partLabel ONLY while downloading; cleared automatically upon completion
+    size_t plPos = line.find(L"[AVD_PL] ");
+    if (plPos != std::wstring::npos) {
+        std::wstring plSpec = Utils::Trim(line.substr(plPos + 9));
+        size_t slashPos = plSpec.find(L'/');
+        if (slashPos != std::wstring::npos) {
+            int pIdx = 0, pTotal = 0;
+            if (ParsePositiveInt(plSpec.substr(0, slashPos), pIdx) &&
+                ParsePositiveInt(plSpec.substr(slashPos + 1), pTotal) && pTotal > 1) {
+                item->playlistIndex = pIdx;
+                item->playlistCount = pTotal;
+                item->partLabel = std::to_wstring(pIdx) + L"/" + std::to_wstring(pTotal);
+            }
+        }
+    } else {
+        size_t dlItemPos = line.find(L"Downloading item ");
+        if (dlItemPos != std::wstring::npos) {
+            std::wstring after = Utils::Trim(line.substr(dlItemPos + 17));
+            size_t ofWord = after.find(L" of ");
+            if (ofWord != std::wstring::npos) {
+                int pIdx = 0, pTotal = 0;
+                if (ParsePositiveInt(after.substr(0, ofWord), pIdx) &&
+                    ParsePositiveInt(after.substr(ofWord + 4), pTotal) && pTotal > 1) {
+                    item->playlistIndex = pIdx;
+                    item->playlistCount = pTotal;
+                    item->partLabel = std::to_wstring(pIdx) + L"/" + std::to_wstring(pTotal);
+                }
+            }
         }
     }
 
@@ -1378,7 +1760,7 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
         if (!dest.empty()) {
             std::wstring strippedDest = StripPartExtension(dest);
             item->stagedPath = strippedDest;
-            std::wstring fname = Utils::GetFilenameFromPath(strippedDest);
+            std::wstring fname = StripStagingAutonumberPrefix(Utils::GetFilenameFromPath(strippedDest));
             item->finalFilename = fname;
             if (item->displayTitle == item->url || item->displayTitle.empty()) {
                 item->displayTitle = fname;
@@ -1396,7 +1778,7 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
             if (pathEnd != std::wstring::npos) {
                 std::wstring movedDest = StripPartExtension(line.substr(pathStart, pathEnd - pathStart));
                 item->stagedPath = movedDest;
-                std::wstring fname = Utils::GetFilenameFromPath(movedDest);
+                std::wstring fname = StripStagingAutonumberPrefix(Utils::GetFilenameFromPath(movedDest));
                 item->finalFilename = fname;
                 if (item->displayTitle == item->url || item->displayTitle.empty()) {
                     item->displayTitle = fname;
@@ -1412,7 +1794,17 @@ void QueueManager::ParseWorkerLine(const std::wstring& line, std::shared_ptr<Que
         if (!stagedFile.empty()) {
             std::wstring strippedStaged = StripPartExtension(stagedFile);
             item->stagedPath = strippedStaged;
-            std::wstring fname = Utils::GetFilenameFromPath(strippedStaged);
+            bool alreadyTracked = false;
+            for (const auto& existingPath : item->stagedFiles) {
+                if (_wcsicmp(existingPath.c_str(), strippedStaged.c_str()) == 0) {
+                    alreadyTracked = true;
+                    break;
+                }
+            }
+            if (!alreadyTracked) {
+                item->stagedFiles.push_back(strippedStaged);
+            }
+            std::wstring fname = StripStagingAutonumberPrefix(Utils::GetFilenameFromPath(strippedStaged));
             item->finalFilename = fname;
             if (item->displayTitle == item->url || item->displayTitle.empty()) {
                 item->displayTitle = item->finalFilename;
@@ -1492,14 +1884,38 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     std::wstring saveDir;
     std::wstring customNameCopy;
     std::wstring refererCopy;
+    std::string sessionCookiesCopy;
+    bool hadInvalidOrExpiredCookies = false;
+    bool cookieRetryAlreadyDone = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         saveDir = item->saveDirectory;
         customNameCopy = item->customFilename;
         refererCopy = item->referer;
+        sessionCookiesCopy = item->sessionCookiesNetscape;
+        hadInvalidOrExpiredCookies = item->hadInvalidOrExpiredCookies;
+        cookieRetryAlreadyDone = item->cookieRetryAttempted;
         item->stagedPath.clear();
+        item->stagedFiles.clear();
         item->fullPath.clear();
+        item->partLabel.clear();
+        item->playlistIndex = 0;
+        item->playlistCount = 0;
     }
+
+    auto wipeCookies = [&]() {
+        if (!sessionCookiesCopy.empty()) {
+            std::fill(sessionCookiesCopy.begin(), sessionCookiesCopy.end(), '\0');
+            sessionCookiesCopy.clear();
+            sessionCookiesCopy.shrink_to_fit();
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!item->sessionCookiesNetscape.empty()) {
+            std::fill(item->sessionCookiesNetscape.begin(), item->sessionCookiesNetscape.end(), '\0');
+            item->sessionCookiesNetscape.clear();
+            item->sessionCookiesNetscape.shrink_to_fit();
+        }
+    };
 
     // Clean save directory path (no trailing slashes)
     while (!saveDir.empty() && (saveDir.back() == L'\\' || saveDir.back() == L'/')) {
@@ -1525,11 +1941,13 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
         // Download using an ASCII-safe staging template inside isolated jobDir;
         // MoveFileWithoutOverwrite applies safeCustomBase + real container extension afterwards,
         // preventing yt-dlp template parsing errors on '%' or special characters in titles.
-        outputFilenameTemplate = L"\"media_%(autonumber)s.%(ext)s\"";
+        outputFilenameTemplate = L"\"media_%(autonumber)05d.%(ext)s\"";
         std::lock_guard<std::mutex> lock(m_mutex);
         item->finalFilename = safeCustomBase;
     } else {
-        outputFilenameTemplate = L"\"%(title)s.%(ext)s\"";
+        // Unique autonumber prefix prevents yt-dlp --no-overwrites from skipping extra videos
+        // inside a multi-video post that share the same title; stripped on finalization.
+        outputFilenameTemplate = L"\"avd%(autonumber)05d_%(title).160B.%(ext)s\"";
     }
 
     // URL sanitization (strip quotes, newlines)
@@ -1557,51 +1975,16 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     // Stage output and temp fragments inside isolated jobDir; finalized atomically into saveDir on completion
     std::wstring pathArgs = L"-P \"home:" + jobDir + L"\" -P \"temp:" + jobDir + L"\" ";
 
-    std::wstring cmdLine = L"\"" + ytdlpExe + L"\" --no-simulate --no-overwrites --progress --newline --no-mtime "
-                         + streamOptions
-                         + L"--print \"before_dl:[AVD_META] %(ext)s|%(width)s|%(height)s|%(resolution)s|%(abr)s|%(tbr)s|%(vcodec)s|%(acodec)s\" "
-                         + L"--print \"after_move:[AVD_META] %(ext)s|%(width)s|%(height)s|%(resolution)s|%(abr)s|%(tbr)s|%(vcodec)s|%(acodec)s\" "
-                         + L"--print \"after_move:[AVD_FILE] %(filepath)s\" "
-                         + denoArg + ffmpegArg + refererArg + formatArgs + pathArgs + L"-o " + outputFilenameTemplate + L" \"" + safeUrl + L"\"";
-
-    if (item->isCancelled) {
-        CleanJobTempDir(jobDir);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            item->status = ItemStatus::Cancelled;
-            item->statusText = L"Canceled";
-            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
-        }
-        ProcessQueue();
-        return;
-    }
-
-    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
-    sa.bInheritHandle = TRUE;
-    sa.lpSecurityDescriptor = NULL;
-
-    HANDLE hReadPipe = NULL;
-    HANDLE hWritePipe = NULL;
-    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
-        CleanJobTempDir(jobDir);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            item->status = ItemStatus::Failed;
-            item->statusText = L"System pipe error";
-            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
-        }
-        ProcessQueue();
-        return;
-    }
-    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si = { sizeof(si) };
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = hWritePipe;
-    si.hStdError = hWritePipe;
-    si.wShowWindow = SW_HIDE;
-
-    PROCESS_INFORMATION pi = { 0 };
+    auto buildCmdLine = [&](const std::wstring& cookieFilePath) -> std::wstring {
+        std::wstring cookieArg = cookieFilePath.empty() ? L"" : (L"--cookies \"" + cookieFilePath + L"\" ");
+        return L"\"" + ytdlpExe + L"\" --no-simulate --no-overwrites --progress --newline --no-mtime "
+             + streamOptions
+             + L"--print \"before_dl:[AVD_PL] %(playlist_index)s/%(playlist_count)s\" "
+             + L"--print \"before_dl:[AVD_META] %(ext)s|%(width)s|%(height)s|%(resolution)s|%(abr)s|%(tbr)s|%(vcodec)s|%(acodec)s\" "
+             + L"--print \"after_move:[AVD_META] %(ext)s|%(width)s|%(height)s|%(resolution)s|%(abr)s|%(tbr)s|%(vcodec)s|%(acodec)s\" "
+             + L"--print \"after_move:[AVD_FILE] %(filepath)s\" "
+             + cookieArg + denoArg + ffmpegArg + refererArg + formatArgs + pathArgs + L"-o " + outputFilenameTemplate + L" \"" + safeUrl + L"\"";
+    };
 
     // Build isolated environment block containing component paths and DENO_DIR
     // Strictly read-only: never modifies the host process PATH or system environment
@@ -1619,21 +2002,314 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
 
     std::vector<wchar_t> envBlock = Utils::BuildChildEnvironmentBlock(prependPath, denoCacheDir);
 
+    // Attempt 1: ALWAYS run as guest (zero cookies sent even if extension supplied cookies)
+    YtDlpAttemptResult res = RunYtDlpAttempt(item, buildCmdLine(L""), envBlock, appDirCopy);
+
+    if (res.pipeError || res.launchError) {
+        wipeCookies();
+        CleanJobTempDir(jobDir);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            item->status = ItemStatus::Failed;
+            item->statusText = res.pipeError ? L"System pipe error" : L"Process launch error";
+            item->errorReason = item->statusText;
+            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+        }
+        ProcessQueue();
+        return;
+    }
+
+    // Attempt 2 (Optional, 1-shot safety guard + anti-bot serialization & 5s cooldown):
+    // ONLY retry with browser session cookies if Attempt 1 failed due to a restriction/login error.
+    // Strictly 1 cookie download runs at a time with a 5-second cooldown between them.
+    // If Attempt 2 also fails, STOP immediately and NEVER retry again with those cookies.
+    bool usedSessionRetry = false;
+    bool attempt1WasRestriction = false;
+    if (!res.cancelled && res.exitCode != 0) {
+        attempt1WasRestriction = IsAuthOrRestrictionFailure(res.logOutput, res.errorReason);
+        if (attempt1WasRestriction && !sessionCookiesCopy.empty() && !cookieRetryAlreadyDone) {
+            // Wait for exclusive cookie download slot + 5s anti-bot cooldown BEFORE writing cookies to disk
+            if (!AcquireCookieSessionSlot(item)) {
+                wipeCookies();
+                res.cancelled = true;
+            } else {
+                struct CookieSlotGuard {
+                    QueueManager* qm;
+                    bool released = false;
+                    void Release() {
+                        if (!released) {
+                            released = true;
+                            qm->ReleaseCookieSessionSlot();
+                        }
+                    }
+                    ~CookieSlotGuard() { Release(); }
+                } slotGuard{this};
+
+                std::wstring cookieFilePath = jobDir + L"\\session_cookies.txt";
+                CleanJobTempDir(jobDir);
+                Utils::EnsureDirectoryExists(jobDir);
+
+                // Write isolated temporary Netscape cookie file for this single retry only
+                bool wroteCookies = false;
+                {
+                    HANDLE hCookieFile = CreateFileW(cookieFilePath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hCookieFile != INVALID_HANDLE_VALUE) {
+                        DWORD written = 0;
+                        if (WriteFile(hCookieFile, sessionCookiesCopy.data(), (DWORD)sessionCookiesCopy.size(), &written, NULL) &&
+                            written == (DWORD)sessionCookiesCopy.size()) {
+                            wroteCookies = true;
+                        }
+                        CloseHandle(hCookieFile);
+                    }
+                }
+
+                // Permanently mark 1-shot guard and wipe in-memory cookies BEFORE starting Attempt 2
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    item->cookieRetryAttempted = true;
+                }
+                wipeCookies();
+
+                if (wroteCookies) {
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        item->statusText = L"Auth Retry";
+                        item->speedEtaStr = L"Retrying once with browser session...";
+                        item->errorReason.clear();
+                        item->stagedPath.clear();
+                        item->stagedFiles.clear();
+                        item->partLabel.clear();
+                        item->playlistIndex = 0;
+                        item->playlistCount = 0;
+                        item->progress = 0.0f;
+                        item->logOutput += L"\r\n[AVD Session] Guest access was restricted. Retrying once with browser session cookies...\r\n";
+                        if (m_notifyHwnd) {
+                            PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
+                        }
+                    }
+
+                    usedSessionRetry = true;
+                    res = RunYtDlpAttempt(item, buildCmdLine(cookieFilePath), envBlock, appDirCopy);
+
+                    // Immediately delete temporary cookie file from disk and release exclusive slot (starts 5s cooldown)
+                    DeleteFileW(cookieFilePath.c_str());
+                    slotGuard.Release();
+
+                    if (res.pipeError || res.launchError) {
+                        CleanJobTempDir(jobDir);
+                        {
+                            std::lock_guard<std::mutex> lock(m_mutex);
+                            item->status = ItemStatus::Failed;
+                            item->statusText = res.pipeError ? L"System pipe error" : L"Process launch error";
+                            item->errorReason = item->statusText;
+                            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+                        }
+                        ProcessQueue();
+                        return;
+                    }
+                } else {
+                    DeleteFileW(cookieFilePath.c_str());
+                    slotGuard.Release();
+                }
+            }
+        } else {
+            wipeCookies();
+        }
+    } else {
+        // Attempt 1 succeeded or was cancelled: cookies were never written or used; wipe from memory immediately
+        wipeCookies();
+    }
+
+    DWORD exitCode = res.exitCode;
+    std::wstring stagedCandidate = res.stagedCandidate;
+    std::vector<std::wstring> recordedStagedFiles = res.recordedStagedFiles;
+    bool wasCancelled = res.cancelled;
+    int extraCardsCreated = 0;
+
+    if (wasCancelled) {
+        CleanJobTempDir(jobDir);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            item->status = ItemStatus::Cancelled;
+            item->statusText = L"Canceled";
+            item->partLabel.clear();
+            item->progress = 0.0f;
+            item->speedEtaStr = L"-";
+        }
+    } else if (exitCode == 0) {
+        // Locate all verified downloaded media files inside isolated jobDir in exact order
+        auto isTempPartial = [](const std::wstring& name) -> bool {
+            if (_wcsicmp(name.c_str(), L"session_cookies.txt") == 0) return true;
+            std::wstring ext = Utils::GetFileExtension(name);
+            return (_wcsicmp(ext.c_str(), L".part") == 0 ||
+                    _wcsicmp(ext.c_str(), L".ytdl") == 0 ||
+                    _wcsicmp(ext.c_str(), L".tmp") == 0);
+        };
+
+        auto resolveExistingPath = [&](std::wstring candidate) -> std::wstring {
+            if (candidate.empty()) return L"";
+            if (Utils::FileExists(candidate)) return candidate;
+            if (isTempPartial(candidate)) {
+                size_t dot = candidate.find_last_of(L'.');
+                if (dot != std::wstring::npos) {
+                    std::wstring stripped = candidate.substr(0, dot);
+                    if (Utils::FileExists(stripped)) return stripped;
+                }
+            }
+            return L"";
+        };
+
+        std::vector<std::wstring> orderedStaged;
+        auto appendUniqueStaged = [&](const std::wstring& p) {
+            if (p.empty() || !Utils::FileExists(p)) return;
+            for (const auto& ex : orderedStaged) {
+                if (_wcsicmp(ex.c_str(), p.c_str()) == 0) return;
+            }
+            orderedStaged.push_back(p);
+        };
+
+        // 1. Prefer ordered [AVD_FILE] paths emitted by yt-dlp
+        for (const auto& recPath : recordedStagedFiles) {
+            appendUniqueStaged(resolveExistingPath(recPath));
+        }
+
+        // 2. Scan jobDir alphabetically (avd00001_ < avd00002_, media_00001 < media_00002) for any remaining files
+        std::vector<std::wstring> dirFiles;
+        std::wstring searchPattern = jobDir + L"\\*";
+        WIN32_FIND_DATAW fd;
+        HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                    wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+                    std::wstring foundName = fd.cFileName;
+                    if (!isTempPartial(foundName)) {
+                        dirFiles.push_back(jobDir + L"\\" + foundName);
+                    }
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+        std::sort(dirFiles.begin(), dirFiles.end(), [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+        for (const auto& df : dirFiles) {
+            appendUniqueStaged(df);
+        }
+
+        // 3. Fallback to last observed stagedCandidate if still empty
+        if (orderedStaged.empty()) {
+            appendUniqueStaged(resolveExistingPath(stagedCandidate));
+        }
+
+        if (orderedStaged.empty()) {
+            CleanJobTempDir(jobDir);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            item->status = ItemStatus::Failed;
+            item->statusText = L"Failed (No output file)";
+            item->errorReason = L"No output file was downloaded";
+            item->partLabel.clear();
+            item->progress = 0.0f;
+            item->speedEtaStr = L"-";
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                item->statusText = (orderedStaged.size() > 1) ? L"Saving files..." : L"Saving file...";
+                if (m_notifyHwnd) {
+                    PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
+                }
+            }
+
+            DWORD moveErr = 0;
+            bool finalized = FinalizeJobFiles(item->id, orderedStaged, safeCustomBase, saveDir, appDirCopy, &extraCardsCreated, &moveErr);
+            CleanJobTempDir(jobDir);
+
+            if (!finalized) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                item->status = ItemStatus::Failed;
+                item->errorReason = L"Failed to save file (code " + std::to_wstring(moveErr) + L")";
+                item->statusText = item->errorReason;
+                item->partLabel.clear();
+                item->progress = 0.0f;
+                item->speedEtaStr = L"-";
+            }
+        }
+    } else {
+        CleanJobTempDir(jobDir);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        item->status = ItemStatus::Failed;
+        item->partLabel.clear();
+        if (usedSessionRetry) {
+            std::wstring lowLog = res.logOutput;
+            for (wchar_t& c : lowLog) c = towlower(c);
+            bool cookieOrAuthFail = IsAuthOrRestrictionFailure(res.logOutput, res.errorReason) ||
+                                    lowLog.find(L"loaderror") != std::wstring::npos ||
+                                    lowLog.find(L"netscape") != std::wstring::npos ||
+                                    lowLog.find(L"cookie") != std::wstring::npos;
+            if (cookieOrAuthFail) {
+                item->errorReason = L"Session cookies expired or rejected (stopped after 1 retry to protect account)";
+            } else if (!item->errorReason.empty()) {
+                item->errorReason = L"Session retry failed: " + item->errorReason + L" (stopped for account safety)";
+            } else {
+                item->errorReason = L"Session retry failed (code " + std::to_wstring(exitCode) + L"; stopped for account safety)";
+            }
+            item->statusText = L"Failed";
+            item->logOutput += L"\r\n[AVD Session] Retry with browser session cookies failed. Download stopped and cookies were discarded (will not retry again to protect your account).\r\n";
+        } else if (attempt1WasRestriction && hadInvalidOrExpiredCookies) {
+            item->errorReason = L"Restricted video: browser session cookies were expired or invalid (refresh login in browser)";
+            item->statusText = L"Failed";
+            item->logOutput += L"\r\n[AVD Session] Browser cookies sent for this request were expired or malformed, so AVD did not attempt a session retry.\r\n";
+        } else if (!item->errorReason.empty()) {
+            item->statusText = item->errorReason;
+        } else {
+            item->statusText = L"Failed (code " + std::to_wstring(exitCode) + L")";
+        }
+        item->speedEtaStr = L"-";
+    }
+
+    if (m_notifyHwnd) {
+        PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, (LPARAM)extraCardsCreated);
+    }
+
+    ProcessQueue();
+}
+
+QueueManager::YtDlpAttemptResult QueueManager::RunYtDlpAttempt(const std::shared_ptr<QueueItem>& item, const std::wstring& cmdLine, const std::vector<wchar_t>& envBlock, const std::wstring& appDir) {
+    YtDlpAttemptResult result;
+
+    if (item->isCancelled) {
+        result.cancelled = true;
+        return result;
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+
+    HANDLE hReadPipe = NULL;
+    HANDLE hWritePipe = NULL;
+    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+        result.pipeError = true;
+        return result;
+    }
+    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = hWritePipe;
+    si.hStdError = hWritePipe;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = { 0 };
+
     std::vector<wchar_t> cmdBuffer(cmdLine.begin(), cmdLine.end());
     cmdBuffer.push_back(L'\0');
 
     if (item->isCancelled) {
         CloseHandle(hWritePipe);
         CloseHandle(hReadPipe);
-        CleanJobTempDir(jobDir);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            item->status = ItemStatus::Cancelled;
-            item->statusText = L"Canceled";
-            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
-        }
-        ProcessQueue();
-        return;
+        result.cancelled = true;
+        return result;
     }
 
     // Create a Job Object so Cancel / Shutdown terminates yt-dlp + PyInstaller children + ffmpeg + deno instantaneously
@@ -1651,8 +2327,8 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
         NULL,
         TRUE,
         CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-        envBlock.empty() ? NULL : envBlock.data(),
-        m_appDir.c_str(),
+        envBlock.empty() ? NULL : const_cast<wchar_t*>(envBlock.data()),
+        appDir.c_str(),
         &si,
         &pi
     );
@@ -1661,15 +2337,8 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     if (!created) {
         if (hJob != NULL) CloseHandle(hJob);
         CloseHandle(hReadPipe);
-        CleanJobTempDir(jobDir);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            item->status = ItemStatus::Failed;
-            item->statusText = L"Process launch error";
-            if (m_notifyHwnd) PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
-        }
-        ProcessQueue();
-        return;
+        result.launchError = true;
+        return result;
     }
 
     if (hJob != NULL) {
@@ -1733,7 +2402,6 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
 
     CloseHandle(hReadPipe);
 
-    // If cancelled during streaming, ensure entire child tree is terminated so WaitForSingleObject doesn't hang
     if (item->isCancelled) {
         if (hJob != NULL) {
             TerminateJobObject(hJob, 1);
@@ -1748,210 +2416,223 @@ void QueueManager::WorkerThread(std::shared_ptr<QueueItem> item) {
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
 
-    std::wstring stagedCandidate;
-    bool wasCancelled = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         item->hProcess = NULL;
         item->hJob = NULL;
         item->processId = 0;
-        wasCancelled = item->isCancelled.load();
-        stagedCandidate = item->stagedPath;
+        result.cancelled = item->isCancelled.load();
+        result.stagedCandidate = item->stagedPath;
+        result.recordedStagedFiles = item->stagedFiles;
+        result.errorReason = item->errorReason;
+        result.logOutput = item->logOutput;
     }
 
     if (hJob != NULL) CloseHandle(hJob);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 
-    if (wasCancelled) {
-        CleanJobTempDir(jobDir);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            item->status = ItemStatus::Cancelled;
-            item->statusText = L"Canceled";
-            item->progress = 0.0f;
-            item->speedEtaStr = L"-";
-        }
-    } else if (exitCode == 0) {
-        // Locate verified downloaded file inside isolated jobDir
-        auto isTempPartial = [](const std::wstring& name) -> bool {
-            std::wstring ext = Utils::GetFileExtension(name);
-            return (_wcsicmp(ext.c_str(), L".part") == 0 ||
-                    _wcsicmp(ext.c_str(), L".ytdl") == 0 ||
-                    _wcsicmp(ext.c_str(), L".tmp") == 0);
-        };
+    result.exitCode = exitCode;
+    return result;
+}
 
-        if (!stagedCandidate.empty() && !Utils::FileExists(stagedCandidate)) {
-            if (isTempPartial(stagedCandidate)) {
-                size_t dot = stagedCandidate.find_last_of(L'.');
-                if (dot != std::wstring::npos) {
-                    std::wstring stripped = stagedCandidate.substr(0, dot);
-                    if (Utils::FileExists(stripped)) {
-                        stagedCandidate = stripped;
-                    }
-                }
-            }
-        }
+bool QueueManager::FinalizeJobFiles(int itemId, const std::vector<std::wstring>& stagedPaths, const std::wstring& safeCustomBase, const std::wstring& saveDir, const std::wstring& appDir, int* outExtraCardsCreated, DWORD* outSysError) {
+    if (outExtraCardsCreated) *outExtraCardsCreated = 0;
+    if (outSysError) *outSysError = 0;
 
-        if (stagedCandidate.empty() || !Utils::FileExists(stagedCandidate)) {
-            stagedCandidate.clear();
-            unsigned long long largestSize = 0;
-            std::wstring searchPattern = jobDir + L"\\*";
-            WIN32_FIND_DATAW fd;
-            HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &fd);
-            if (hFind != INVALID_HANDLE_VALUE) {
-                do {
-                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                        wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
-                        std::wstring foundName = fd.cFileName;
-                        if (!isTempPartial(foundName)) {
-                            unsigned long long fsize = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-                            if (stagedCandidate.empty() || fsize >= largestSize) {
-                                stagedCandidate = jobDir + L"\\" + foundName;
-                                largestSize = fsize;
-                            }
-                        }
-                    }
-                } while (FindNextFileW(hFind, &fd));
-                FindClose(hFind);
-            }
-        }
-
-        if (stagedCandidate.empty() || !Utils::FileExists(stagedCandidate)) {
-            CleanJobTempDir(jobDir);
-            std::lock_guard<std::mutex> lock(m_mutex);
-            item->status = ItemStatus::Failed;
-            item->statusText = L"Failed (No output file)";
-            item->errorReason = L"No output file was downloaded";
-            item->progress = 0.0f;
-            item->speedEtaStr = L"-";
-        } else {
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                item->statusText = L"Saving file...";
-                if (m_notifyHwnd) {
-                    PostMessageW(m_notifyHwnd, WM_AVD_ITEM_UPDATE, (WPARAM)item->id, 0);
-                }
-            }
-
-            std::wstring stagedFilename = Utils::GetFilenameFromPath(stagedCandidate);
-            std::wstring stagedExt = Utils::GetFileExtension(stagedFilename);
-            if (stagedExt.empty()) {
-                stagedExt = (item->formatCode == 2) ? L".mp3" : L".mp4";
-            }
-
-            std::wstring preferredName = !safeCustomBase.empty()
-                                         ? Utils::EnsureFileExtension(safeCustomBase, stagedExt)
-                                         : Utils::EnsureFileExtension(stagedFilename, stagedExt);
-            std::wstring finalDestPath;
-            std::wstring finalDestName;
-            DWORD moveErr = 0;
-            bool moved = MoveFileWithoutOverwrite(stagedCandidate, saveDir, preferredName, item->id, finalDestPath, finalDestName, &moveErr);
-
-            // If any extra media files remain in jobDir (e.g. playlist links), move them safely too
-            if (moved) {
-                std::wstring extraPattern = jobDir + L"\\*";
-                WIN32_FIND_DATAW fdExtra;
-                HANDLE hFindExtra = FindFirstFileW(extraPattern.c_str(), &fdExtra);
-                if (hFindExtra != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (!(fdExtra.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                            wcscmp(fdExtra.cFileName, L".") != 0 && wcscmp(fdExtra.cFileName, L"..") != 0) {
-                            std::wstring extraName = fdExtra.cFileName;
-                            if (!isTempPartial(extraName)) {
-                                std::wstring extraSrc = jobDir + L"\\" + extraName;
-                                std::wstring extraExt = Utils::GetFileExtension(extraName);
-                                if (extraExt.empty()) {
-                                    extraExt = (item->formatCode == 2) ? L".mp3" : L".mp4";
-                                }
-                                std::wstring extraPref = !safeCustomBase.empty()
-                                                         ? Utils::EnsureFileExtension(safeCustomBase, extraExt)
-                                                         : Utils::EnsureFileExtension(extraName, extraExt);
-                                std::wstring dummyPath, dummyName;
-                                MoveFileWithoutOverwrite(extraSrc, saveDir, extraPref, -1, dummyPath, dummyName);
-                            }
-                        }
-                    } while (FindNextFileW(hFindExtra, &fdExtra));
-                    FindClose(hFindExtra);
-                }
-            }
-
-            CleanJobTempDir(jobDir);
-
-            if (moved) {
-                WIN32_FILE_ATTRIBUTE_DATA fad = { 0 };
-                std::wstring measuredSize;
-                if (GetFileAttributesExW(finalDestPath.c_str(), GetFileExInfoStandard, &fad)) {
-                    unsigned long long bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-                    measuredSize = Utils::FormatFileSize(bytes);
-                }
-
-                // Probe final media file outside m_mutex to ensure exact format + resolution (video) / bitrate (audio)
-                std::wstring probedMeta;
-                bool probedAudio = false;
-                bool hasProbed = ProbeFileMediaInfo(finalDestPath, item->formatCode, appDirCopy, probedMeta, probedAudio);
-
-                std::lock_guard<std::mutex> lock(m_mutex);
-                item->fullPath = finalDestPath;
-                item->finalFilename = finalDestName;
-                if ((item->sizeStr == L"-" || item->sizeStr.empty()) && !measuredSize.empty()) {
-                    item->sizeStr = measuredSize;
-                }
-                if (hasProbed && !probedMeta.empty()) {
-                    item->mediaInfo = probedMeta;
-                    item->isAudioOnly = probedAudio;
-                } else if (item->mediaInfo.empty()) {
-                    item->mediaInfo = UpperExtLabel(Utils::GetFileExtension(finalDestName));
-                }
-
-                std::wstring finalExt = Utils::GetFileExtension(finalDestName);
-                std::wstring finalStem = (!finalExt.empty() && finalDestName.length() > finalExt.length())
-                                         ? finalDestName.substr(0, finalDestName.length() - finalExt.length())
-                                         : finalDestName;
-
-                if (item->displayTitle == item->url || item->displayTitle.empty()) {
-                    item->displayTitle = finalDestName;
-                } else if (_wcsicmp(finalDestName.c_str(), preferredName.c_str()) != 0) {
-                    // Collision auto-rename occurred; reflect the unique name on the UI card
-                    item->displayTitle = finalStem;
-                }
-
-                item->status = ItemStatus::Completed;
-                item->statusText = L"Completed";
-                item->progress = 100.0f;
-                item->speedEtaStr = L"Done";
-
-                std::wstring logSummary = L"Download completed successfully.\r\nFile: " + item->finalFilename +
-                                          L"\r\nLocation: " + item->fullPath + L"\r\n";
-                if (_wcsicmp(finalDestName.c_str(), preferredName.c_str()) != 0) {
-                    logSummary += L"Note: Renamed from \"" + preferredName + L"\" to avoid overwriting an existing file.\r\n";
-                }
-                item->logOutput = logSummary;
-                item->logOutput.shrink_to_fit();
-            } else {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                item->status = ItemStatus::Failed;
-                item->errorReason = L"Failed to save file (code " + std::to_wstring(moveErr) + L")";
-                item->statusText = item->errorReason;
-                item->progress = 0.0f;
-                item->speedEtaStr = L"-";
-            }
-        }
-    } else {
-        CleanJobTempDir(jobDir);
+    int formatCode = 0;
+    {
         std::lock_guard<std::mutex> lock(m_mutex);
-        item->status = ItemStatus::Failed;
-        if (!item->errorReason.empty()) {
-            item->statusText = item->errorReason;
-        } else {
-            item->statusText = L"Failed (code " + std::to_wstring(exitCode) + L")";
+        bool found = false;
+        for (const auto& it : m_items) {
+            if (it->id == itemId) {
+                formatCode = it->formatCode;
+                found = true;
+                break;
+            }
         }
-        item->speedEtaStr = L"-";
+        if (!found) return false;
     }
 
-    if (m_notifyHwnd) {
-        PostMessageW(m_notifyHwnd, WM_AVD_ITEM_FINISHED, (WPARAM)item->id, 0);
+    std::vector<std::wstring> existingStaged;
+    for (const auto& p : stagedPaths) {
+        if (p.empty() || !Utils::FileExists(p)) continue;
+        bool dup = false;
+        for (const auto& ex : existingStaged) {
+            if (_wcsicmp(ex.c_str(), p.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) existingStaged.push_back(p);
+    }
+    if (existingStaged.empty()) return false;
+
+    std::vector<std::wstring> stagedFilenames;
+    stagedFilenames.reserve(existingStaged.size());
+    for (const auto& p : existingStaged) {
+        stagedFilenames.push_back(Utils::GetFilenameFromPath(p));
     }
 
-    ProcessQueue();
+    std::vector<std::wstring> preferredNames = BuildMultiFilePreferredNames(stagedFilenames, safeCustomBase, formatCode);
+
+    struct CompletedFileRecord {
+        std::wstring preferredName;
+        std::wstring finalPath;
+        std::wstring finalName;
+        std::wstring measuredSize;
+        std::wstring mediaInfo;
+        bool isAudioOnly = false;
+        bool hasProbed = false;
+    };
+
+    std::vector<CompletedFileRecord> movedFiles;
+    movedFiles.reserve(existingStaged.size());
+    DWORD firstMoveErr = 0;
+
+    // Move files, measure exact disk sizes, and probe media info strictly OUTSIDE m_mutex
+    for (size_t i = 0; i < existingStaged.size(); ++i) {
+        std::wstring finalDestPath;
+        std::wstring finalDestName;
+        DWORD err = 0;
+        int ownerId = (i == 0) ? itemId : -1;
+        if (!MoveFileWithoutOverwrite(existingStaged[i], saveDir, preferredNames[i], ownerId, finalDestPath, finalDestName, &err)) {
+            if (firstMoveErr == 0) firstMoveErr = err;
+            continue;
+        }
+
+        CompletedFileRecord rec;
+        rec.preferredName = preferredNames[i];
+        rec.finalPath = finalDestPath;
+        rec.finalName = finalDestName;
+
+        WIN32_FILE_ATTRIBUTE_DATA fad = { 0 };
+        if (GetFileAttributesExW(finalDestPath.c_str(), GetFileExInfoStandard, &fad)) {
+            unsigned long long bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+            rec.measuredSize = Utils::FormatFileSize(bytes);
+        }
+
+        rec.hasProbed = ProbeFileMediaInfo(finalDestPath, formatCode, appDir, rec.mediaInfo, rec.isAudioOnly);
+        movedFiles.push_back(std::move(rec));
+    }
+
+    if (movedFiles.empty()) {
+        if (outSysError) *outSysError = firstMoveErr;
+        return false;
+    }
+
+    int total = (int)movedFiles.size();
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto primaryIt = m_items.end();
+    for (auto it = m_items.begin(); it != m_items.end(); ++it) {
+        if ((*it)->id == itemId) {
+            primaryIt = it;
+            break;
+        }
+    }
+    if (primaryIt == m_items.end()) {
+        return false;
+    }
+
+    auto primary = *primaryIt;
+
+    auto extractStem = [](const std::wstring& filename) -> std::wstring {
+        std::wstring ext = Utils::GetFileExtension(filename);
+        return (!ext.empty() && filename.length() > ext.length())
+               ? filename.substr(0, filename.length() - ext.length())
+               : filename;
+    };
+
+    // Update primary card (File 1 of N)
+    {
+        const auto& rec = movedFiles[0];
+        primary->fullPath = rec.finalPath;
+        primary->finalFilename = rec.finalName;
+        if (!rec.measuredSize.empty()) {
+            primary->sizeStr = rec.measuredSize;
+        }
+        if (rec.hasProbed && !rec.mediaInfo.empty()) {
+            primary->mediaInfo = rec.mediaInfo;
+            primary->isAudioOnly = rec.isAudioOnly;
+        } else if (primary->mediaInfo.empty()) {
+            primary->mediaInfo = UpperExtLabel(Utils::GetFileExtension(rec.finalName));
+        }
+
+        primary->partLabel.clear();
+        // Always reflect exact saved filename with extension (e.g. "video.mp4") on completed cards
+        primary->displayTitle = rec.finalName;
+
+        primary->status = ItemStatus::Completed;
+        primary->statusText = L"Completed";
+        primary->progress = 100.0f;
+        primary->speedEtaStr = L"Done";
+
+        std::wstring logSummary = (total > 1)
+            ? (L"Download completed successfully (File 1 of " + std::to_wstring(total) + L").\r\n")
+            : L"Download completed successfully.\r\n";
+        logSummary += L"File: " + primary->finalFilename + L"\r\nLocation: " + primary->fullPath + L"\r\n";
+        if (_wcsicmp(rec.finalName.c_str(), rec.preferredName.c_str()) != 0) {
+            logSummary += L"Note: Renamed from \"" + rec.preferredName + L"\" to avoid overwriting an existing file.\r\n";
+        }
+        primary->logOutput = logSummary;
+        primary->logOutput.shrink_to_fit();
+    }
+
+    // Spawn individual cards for files 2..N right after the primary card
+    std::vector<std::shared_ptr<QueueItem>> extras;
+    for (int i = 1; i < total; ++i) {
+        const auto& rec = movedFiles[i];
+        m_nextId++;
+        auto extra = std::make_shared<QueueItem>();
+        extra->id = m_nextId;
+        extra->url = primary->url;
+        extra->referer = primary->referer;
+        extra->formatStr = primary->formatStr;
+        extra->formatCode = primary->formatCode;
+        extra->saveDirectory = primary->saveDirectory;
+        extra->dateAdded = primary->dateAdded;
+
+        std::wstring finalStem = extractStem(rec.finalName);
+        extra->fullPath = rec.finalPath;
+        extra->finalFilename = rec.finalName;
+        extra->displayTitle = rec.finalName;
+        extra->customFilename = finalStem;
+        extra->sizeStr = rec.measuredSize.empty() ? L"-" : rec.measuredSize;
+
+        if (rec.hasProbed && !rec.mediaInfo.empty()) {
+            extra->mediaInfo = rec.mediaInfo;
+            extra->isAudioOnly = rec.isAudioOnly;
+        } else {
+            extra->mediaInfo = UpperExtLabel(Utils::GetFileExtension(rec.finalName));
+            extra->isAudioOnly = (primary->formatCode == 2 || primary->formatCode == 3) ||
+                                 IsAudioExtensionW(Utils::GetFileExtension(rec.finalName));
+        }
+
+        extra->partLabel.clear();
+        extra->status = ItemStatus::Completed;
+        extra->statusText = L"Completed";
+        extra->progress = 100.0f;
+        extra->speedEtaStr = L"Done";
+
+        std::wstring logSummary = L"Download completed successfully (File " + std::to_wstring(i + 1) +
+                                  L" of " + std::to_wstring(total) + L").\r\n" +
+                                  L"File: " + extra->finalFilename + L"\r\nLocation: " + extra->fullPath + L"\r\n";
+        if (_wcsicmp(rec.finalName.c_str(), rec.preferredName.c_str()) != 0) {
+            logSummary += L"Note: Renamed from \"" + rec.preferredName + L"\" to avoid overwriting an existing file.\r\n";
+        }
+        extra->logOutput = logSummary;
+        extra->logOutput.shrink_to_fit();
+
+        extras.push_back(std::move(extra));
+    }
+
+    if (!extras.empty()) {
+        m_items.insert(primaryIt + 1, extras.begin(), extras.end());
+    }
+
+    if (outExtraCardsCreated) {
+        *outExtraCardsCreated = (int)extras.size();
+    }
+    return true;
 }

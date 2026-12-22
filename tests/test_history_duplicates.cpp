@@ -104,7 +104,7 @@ int main() {
 
     cm.LoadConfig();
     assert(cm.GetConfig().format == 0); // Reset to Auto
-    assert(cm.GetConfig().maxConcurrent == 2); // Reset to 2
+    assert(cm.GetConfig().maxConcurrent == 1); // Default & reset to 1 (Sequential) for anti-bot safety
     assert(cm.GetConfig().useDefaultFolder == true); // Reset to default folder
     assert(cm.GetConfig().autoCheckUpdates == false); // Disabled by default for security / anti-MITM
     assert(Utils::PathsEqual(cm.GetConfig().downloadFolder, cm.GetDefaultDownloadFolder()));
@@ -117,7 +117,7 @@ int main() {
     assert(!Utils::FileExists(cfgPath));
     // Settings remain alive in memory:
     assert(cm.GetConfig().format == 0);
-    assert(cm.GetConfig().maxConcurrent == 2);
+    assert(cm.GetConfig().maxConcurrent == 1);
     assert(cm.GetConfig().autoCheckUpdates == false);
     // Saving recreates it properly:
     cm.GetConfig().autonameValue = L"video1";
@@ -828,6 +828,7 @@ int main() {
             std::string pingResp = sendRawHttp("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             assert(pingResp.find("200 OK") != std::string::npos);
             assert(pingResp.find("\"app\":\"AVD\"") != std::string::npos);
+            assert(pingResp.find("\"cookiesSupported\":true") != std::string::npos);
 
             // 2) External untrusted web / null / malformed Origins must receive 403 "Untrusted origin" without wildcard CORS
             for (const std::string& badOrig : { std::string("https://evil.example"),
@@ -1034,6 +1035,297 @@ int main() {
         std::wcout << L"[PASS] Media Metadata Badges, yt-dlp Meta Parsing & History Persistence\n";
     }
 
-    std::wcout << L"\nALL 20 UNIT TESTS PASSED SUCCESSFULLY!\n";
+    // 21. Test Multi-Video Staging Prefix, Numbered Naming, Auto-Split Cards, Independent Delete & PartLabel Persistence
+    {
+        // A. StripStagingAutonumberPrefix
+        assert(QueueManager::StripStagingAutonumberPrefix(L"avd00001_My Video.mp4") == L"My Video.mp4");
+        assert(QueueManager::StripStagingAutonumberPrefix(L"avd00012_Post #2.mp4") == L"Post #2.mp4");
+        assert(QueueManager::StripStagingAutonumberPrefix(L"12345_RealNumberedTitle.mp4") == L"12345_RealNumberedTitle.mp4");
+        assert(QueueManager::StripStagingAutonumberPrefix(L"avd00001_") == L"avd00001_");
+
+        // B. BuildMultiFilePreferredNames
+        {
+            auto single = QueueManager::BuildMultiFilePreferredNames({ L"media_00001.mp4" }, L"Dance", 0);
+            assert(single.size() == 1 && single[0] == L"Dance.mp4");
+
+            auto twoSameCustom = QueueManager::BuildMultiFilePreferredNames(
+                { L"media_00001.mp4", L"media_00002.mp4" }, L"Moroi on X_ 'Dance'", 0);
+            assert(twoSameCustom.size() == 2);
+            assert(twoSameCustom[0] == L"Moroi on X_ 'Dance' (1).mp4");
+            assert(twoSameCustom[1] == L"Moroi on X_ 'Dance' (2).mp4");
+
+            auto threeSameYtDlp = QueueManager::BuildMultiFilePreferredNames(
+                { L"avd00001_SameClip.mp4", L"avd00002_SameClip.mp4", L"avd00003_SameClip.mp4" }, L"", 0);
+            assert(threeSameYtDlp.size() == 3);
+            assert(threeSameYtDlp[0] == L"SameClip (1).mp4");
+            assert(threeSameYtDlp[1] == L"SameClip (2).mp4");
+            assert(threeSameYtDlp[2] == L"SameClip (3).mp4");
+
+            auto twoDistinctPlaylist = QueueManager::BuildMultiFilePreferredNames(
+                { L"avd00001_Intro #1.mp4", L"avd00002_Outro #2.mp4" }, L"", 0);
+            assert(twoDistinctPlaylist.size() == 2);
+            assert(twoDistinctPlaylist[0] == L"Intro #1.mp4");
+            assert(twoDistinctPlaylist[1] == L"Outro #2.mp4");
+
+            // yt-dlp Twitter/X identical-base " #1", " #2" suffixes normalize cleanly to " (1)", " (2)"
+            auto twoTwitterHash = QueueManager::BuildMultiFilePreferredNames(
+                { L"avd00001_Moroi - Dance... #1.mp4", L"avd00002_Moroi - Dance... #2.mp4" }, L"", 0);
+            assert(twoTwitterHash.size() == 2);
+            assert(twoTwitterHash[0] == L"Moroi - Dance (1).mp4");
+            assert(twoTwitterHash[1] == L"Moroi - Dance (2).mp4");
+        }
+
+        // C. End-to-end FinalizeJobFiles card splitting, ordering, exact sizes, and independent delete
+        std::wstring mvRoot = appDir + L"\\build\\test_multivideo";
+        std::wstring mvStage = mvRoot + L"\\stage";
+        std::wstring mvSave = mvRoot + L"\\save";
+        Utils::EnsureDirectoryExists(mvStage);
+        Utils::EnsureDirectoryExists(mvSave);
+
+        auto writeBytes = [](const std::wstring& path, size_t count, char fill) {
+            std::ofstream ofs(path.c_str(), std::ios::binary | std::ios::trunc);
+            std::string buf(count, fill);
+            ofs.write(buf.data(), (std::streamsize)buf.size());
+        };
+
+        std::wstring f1 = mvStage + L"\\media_00001.mp4";
+        std::wstring f2 = mvStage + L"\\media_00002.mp4";
+        writeBytes(f1, 4096, 'A');
+        writeBytes(f2, 8192, 'B');
+
+        QueueManager qmMv;
+        qmMv.Init(NULL, appDir);
+        qmMv.SetPaused(true);
+
+        int idBefore = qmMv.AddItem(L"https://example.com/before", L"BeforeClip", 0, mvSave);
+        int idMulti = qmMv.AddItem(L"https://x.com/Moroi_Dergy/status/2134515706074919087", L"Dance Post", 0, mvSave);
+        int idAfter = qmMv.AddItem(L"https://example.com/after", L"AfterClip", 0, mvSave);
+
+        int extraCreated = 0;
+        DWORD sysErr = 0;
+        assert(qmMv.FinalizeJobFiles(idMulti, { f1, f2 }, L"Dance Post", mvSave, appDir, &extraCreated, &sysErr));
+        assert(extraCreated == 1);
+
+        auto snaps = qmMv.GetAllItemSnapshots();
+        assert(snaps.size() == 4);
+        // Exact order: Before -> Dance Post (1) -> Dance Post (2) -> After
+        assert(snaps[0].id == idBefore);
+        assert(snaps[1].id == idMulti);
+        assert(snaps[1].finalFilename == L"Dance Post (1).mp4");
+        assert(snaps[1].displayTitle == L"Dance Post (1).mp4");
+        assert(snaps[1].partLabel.empty()); // Part badge is strictly for active download progress, never shown after completion
+        assert(snaps[1].sizeStr == L"4.00 KB");
+        assert(snaps[1].status == ItemStatus::Completed);
+
+        assert(snaps[2].id != idMulti && snaps[2].id != idBefore && snaps[2].id != idAfter);
+        assert(snaps[2].finalFilename == L"Dance Post (2).mp4");
+        assert(snaps[2].displayTitle == L"Dance Post (2).mp4");
+        assert(snaps[2].partLabel.empty());
+        assert(snaps[2].sizeStr == L"8.00 KB");
+        assert(snaps[2].status == ItemStatus::Completed);
+        assert(snaps[2].url == snaps[1].url);
+
+        assert(snaps[3].id == idAfter);
+
+        // Verify independent Delete on Video 2 leaves Video 1 untouched on disk and in list
+        assert(qmMv.DeleteItem(snaps[2].id, true));
+        assert(!Utils::FileExists(mvSave + L"\\Dance Post (2).mp4"));
+        assert(Utils::FileExists(mvSave + L"\\Dance Post (1).mp4"));
+        assert(qmMv.GetItemById(snaps[1].id) != nullptr);
+
+        // Verify collision increment for already-numbered preferred name "Dance Post (1).mp4" -> "Dance Post (2).mp4" (not "(1) (1)")
+        std::wstring f3 = mvStage + L"\\media_00003.mp4";
+        writeBytes(f3, 2048, 'C');
+        std::wstring outP3, outN3;
+        assert(qmMv.MoveFileWithoutOverwrite(f3, mvSave, L"Dance Post (1).mp4", -1, outP3, outN3));
+        assert(outN3 == L"Dance Post (2).mp4");
+
+        // D. Verify clean human-readable yt-dlp error extraction (no 35-char tweet ID cutoff)
+        assert(QueueManager::FormatYtDlpErrorReason(
+            L"ERROR: [twitter] 2135023421238939786: No video could be found in this tweet") ==
+            L"No video found (post may be NSFW/age-restricted or require login)");
+        assert(QueueManager::FormatYtDlpErrorReason(
+            L"ERROR: [generic] 99887766: Unable to extract playlist metadata from page") ==
+            L"Unable to extract playlist metadata from page");
+
+        // Cleanup test directory
+        DeleteFileW((mvSave + L"\\Dance Post (1).mp4").c_str());
+        DeleteFileW((mvSave + L"\\Dance Post (2).mp4").c_str());
+        RemoveDirectoryW(mvSave.c_str());
+        RemoveDirectoryW(mvStage.c_str());
+        RemoveDirectoryW(mvRoot.c_str());
+
+        std::wcout << L"[PASS] Multi-Video Auto-Split Cards, Numbered Naming, Independent Delete & Clean Error Parsing\n";
+    }
+
+    // 22. Test Extension Session Cookies (JSON + Netscape validation, expiry/garbage defense, auth classifier, 1-shot safety)
+    {
+        // A. Valid JSON chrome.cookies.getAll array with mixed valid, session, expired, and malicious entries
+        std::string jsonValidCookies =
+            "{"
+            "\"url\":\"https://x.com/SaphirixAI/status/2135023421238939786\","
+            "\"title\":\"Restricted Post\","
+            "\"format\":\"auto\","
+            "\"cookies\":["
+            "  {\"domain\":\".x.com\",\"path\":\"/\",\"secure\":true,\"expirationDate\":4102444800,\"name\":\"auth_token\",\"value\":\"valid_token_abc\"},"
+            "  {\"domain\":\"x.com\",\"hostOnly\":true,\"path\":\"/\",\"secure\":true,\"name\":\"ct0\",\"value\":\"csrf_session_xyz\"},"
+            "  {\"domain\":\".x.com\",\"path\":\"/\",\"secure\":true,\"expirationDate\":1000000000,\"name\":\"expired_tok\",\"value\":\"old_val\"},"
+            "  {\"domain\":\".x.com\",\"path\":\"/\",\"secure\":true,\"expirationDate\":4102444800,\"name\":\"bad_inject\",\"value\":\"evil\\n.evil.com\\tTRUE\\t/\\tTRUE\\t0\\tx\\ty\"},"
+            "  {\"domain\":\"nodot\",\"path\":\"/\",\"name\":\"bad_dom\",\"value\":\"123\"}"
+            "]"
+            "}";
+        std::vector<ExternalDownloadRequest> cookieReqs;
+        assert(ExternalIPC::ParseDownloadJson(jsonValidCookies, cookieReqs));
+        assert(cookieReqs.size() == 1);
+        assert(!cookieReqs[0].cookiesNetscape.empty());
+        assert(!cookieReqs[0].hadInvalidOrExpiredCookies);
+        assert(cookieReqs[0].cookiesNetscape.find("# Netscape HTTP Cookie File\n") == 0);
+        assert(cookieReqs[0].cookiesNetscape.find(".x.com\tTRUE\t/\tTRUE\t4102444800\tauth_token\tvalid_token_abc\n") != std::string::npos);
+        assert(cookieReqs[0].cookiesNetscape.find("x.com\tFALSE\t/\tTRUE\t0\tct0\tcsrf_session_xyz\n") != std::string::npos);
+        assert(cookieReqs[0].cookiesNetscape.find("expired_tok") == std::string::npos);
+        assert(cookieReqs[0].cookiesNetscape.find("bad_inject") == std::string::npos);
+        assert(cookieReqs[0].cookiesNetscape.find("bad_dom") == std::string::npos);
+
+        // B. All-expired / broken cookie payloads must yield empty Netscape output and set hadInvalidOrExpiredCookies
+        std::string jsonExpiredOnly =
+            "{\"url\":\"https://x.com/test/status/1\",\"cookies\":[{\"domain\":\".x.com\",\"path\":\"/\",\"expirationDate\":1000000,\"name\":\"old\",\"value\":\"1\"}]}";
+        assert(ExternalIPC::ParseDownloadJson(jsonExpiredOnly, cookieReqs));
+        assert(cookieReqs.size() == 1);
+        assert(cookieReqs[0].cookiesNetscape.empty());
+        assert(cookieReqs[0].hadInvalidOrExpiredCookies == true);
+
+        std::string jsonGarbageCookies =
+            "{\"url\":\"https://x.com/test/status/2\",\"cookiesTxt\":\"not a valid netscape file at all\\nrandom broken text\"}";
+        assert(ExternalIPC::ParseDownloadJson(jsonGarbageCookies, cookieReqs));
+        assert(cookieReqs.size() == 1);
+        assert(cookieReqs[0].cookiesNetscape.empty());
+        assert(cookieReqs[0].hadInvalidOrExpiredCookies == true);
+
+        // C. Netscape string normalization (#HttpOnly_ support + expiry filtering)
+        int validCnt = 0, expCnt = 0;
+        std::string rawNet =
+            "# Netscape HTTP Cookie File\r\n"
+            "#HttpOnly_.x.com\tTRUE\t/\tTRUE\t4102444800\tauth_token\tnet_tok\r\n"
+            ".x.com\tTRUE\t/\tTRUE\t946684800\tstale_tok\told\r\n"
+            "broken\tline\tonly\t4cols\r\n";
+        std::string normNet = ExternalIPC::NormalizeNetscapeCookies(rawNet, &validCnt, &expCnt, 1800000000);
+        assert(validCnt == 1 && expCnt == 1);
+        assert(normNet.find(".x.com\tTRUE\t/\tTRUE\t4102444800\tauth_token\tnet_tok\n") != std::string::npos);
+        assert(normNet.find("stale_tok") == std::string::npos);
+
+        // D. Auth / Restriction failure classifier (guest-first safety rules)
+        assert(QueueManager::IsAuthOrRestrictionFailure(L"ERROR: [twitter] 2135023421238939786: No video could be found in this tweet", L""));
+        assert(QueueManager::IsAuthOrRestrictionFailure(L"ERROR: [twitter] 123: NSFW tweet requires authentication", L""));
+        assert(QueueManager::IsAuthOrRestrictionFailure(L"ERROR: [youtube] abc: Sign in to confirm your age", L""));
+        assert(QueueManager::IsAuthOrRestrictionFailure(L"ERROR: [youtube] abc: Private video", L""));
+        assert(QueueManager::IsAuthOrRestrictionFailure(L"ERROR: [bsky] xyz: Login required", L""));
+        assert(QueueManager::IsAuthOrRestrictionFailure(L"HTTP Error 401: Unauthorized", L""));
+
+        // Hard exclusions: MUST NEVER trigger cookie retry on rate limits, 404, 5xx, network errors, or unsupported URLs
+        assert(!QueueManager::IsAuthOrRestrictionFailure(L"ERROR: HTTP Error 429: Too Many Requests", L"Blocked (HTTP 429: Rate limited)"));
+        assert(!QueueManager::IsAuthOrRestrictionFailure(L"ERROR: Rate limit exceeded; sign in", L""));
+        assert(!QueueManager::IsAuthOrRestrictionFailure(L"ERROR: Unsupported URL: https://example.com/", L"Unsupported site/link"));
+        assert(!QueueManager::IsAuthOrRestrictionFailure(L"ERROR: Connection reset by peer", L"Connection lost / Network error"));
+        assert(!QueueManager::IsAuthOrRestrictionFailure(L"ERROR: HTTP Error 503: Service Unavailable", L""));
+        assert(!QueueManager::IsAuthOrRestrictionFailure(L"ERROR: HTTP Error 404: Not Found", L"Video Not Found (404)"));
+
+        // E. 1-Shot safety & memory wipe on manual Retry and Cancel
+        QueueManager qmSec;
+        qmSec.Init(NULL, appDir);
+        qmSec.SetPaused(true);
+        int cid = qmSec.AddItem(L"https://x.com/test/status/99", L"SecClip", 0, appDir + L"\\Downloads", L"", normNet, false);
+        auto secItem = qmSec.GetItemById(cid);
+        assert(secItem != nullptr && !secItem->sessionCookiesNetscape.empty());
+        secItem->status = ItemStatus::Failed;
+        assert(qmSec.RetryItem(cid));
+        assert(secItem->sessionCookiesNetscape.empty()); // Manual retry never reuses stale session cookies
+
+        int cid2 = qmSec.AddItem(L"https://x.com/test/status/100", L"SecClip2", 0, appDir + L"\\Downloads", L"", normNet, false);
+        auto secItem2 = qmSec.GetItemById(cid2);
+        assert(secItem2 != nullptr && !secItem2->sessionCookiesNetscape.empty());
+        qmSec.CancelItem(cid2);
+        assert(secItem2->sessionCookiesNetscape.empty()); // Cancel wipes cookies from memory immediately
+
+        std::wcout << L"[PASS] Extension Session Cookies (validation, expiry defense, auth classifier & 1-shot safety)\n";
+    }
+
+    // 23. Test Default Sequential Concurrency, Active Cookie Dispatch Gate, Serialization & 5s Anti-Bot Cooldown
+    {
+        QueueManager qmAntiBot;
+        qmAntiBot.Init(NULL, appDir);
+        assert(qmAntiBot.GetMaxConcurrent() == 1);      // Default Sequential (1)
+        assert(qmAntiBot.GetCookieCooldownMs() == 5000); // Default 5-second cooldown
+        assert(!qmAntiBot.IsCookieDownloadActive());
+
+        // Set Parallel=4 and verify active cookie download STILL holds ProcessQueue from dispatching extra items
+        qmAntiBot.SetMaxConcurrent(4);
+        qmAntiBot.SetCookieCooldownMs(300); // Shortened for fast deterministic test timing
+
+        int idA = qmAntiBot.AddItem(L"https://x.com/test/status/201", L"CookieA", 0, appDir + L"\\Downloads");
+        auto itemA = qmAntiBot.GetItemById(idA);
+        assert(itemA != nullptr);
+
+        assert(qmAntiBot.AcquireCookieSessionSlot(itemA));
+        assert(qmAntiBot.IsCookieDownloadActive());
+
+        // Even with Parallel=4 and queue unpaused, ProcessQueue MUST hold new queued items while cookie slot is active
+        int idHeld = qmAntiBot.AddItem(L"https://x.com/test/status/202", L"HeldWhileCookie", 0, appDir + L"\\Downloads");
+        qmAntiBot.ProcessQueue();
+        QueueItemSnapshot heldSnap;
+        assert(qmAntiBot.GetItemSnapshot(idHeld, heldSnap));
+        assert(heldSnap.status == ItemStatus::Queued);
+
+        // Verify second worker strictly waits for ReleaseCookieSessionSlot() + full cooldown (never overlaps!)
+        int idB = qmAntiBot.AddItem(L"https://x.com/test/status/203", L"CookieB", 0, appDir + L"\\Downloads");
+        auto itemB = qmAntiBot.GetItemById(idB);
+        std::atomic<bool> bAcquired{false};
+        std::atomic<long long> elapsedSinceReleaseMs{0};
+        std::chrono::steady_clock::time_point releaseTime;
+
+        std::thread waiterB([&]() {
+            bool ok = qmAntiBot.AcquireCookieSessionSlot(itemB);
+            if (ok) {
+                auto gotAt = std::chrono::steady_clock::now();
+                elapsedSinceReleaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(gotAt - releaseTime).count();
+                bAcquired = true;
+                qmAntiBot.ReleaseCookieSessionSlot();
+            }
+        });
+
+        Sleep(120);
+        assert(!bAcquired.load()); // Strictly blocked while itemA holds cookie slot!
+
+        releaseTime = std::chrono::steady_clock::now();
+        qmAntiBot.ReleaseCookieSessionSlot();
+        waiterB.join();
+
+        assert(bAcquired.load());
+        assert(elapsedSinceReleaseMs.load() >= 250); // Enforced 300ms cooldown after itemA finished!
+
+        // Verify Cancel wakes a worker waiting inside a long cooldown instantaneously (< 300ms)
+        qmAntiBot.SetCookieCooldownMs(5000);
+        assert(qmAntiBot.AcquireCookieSessionSlot(itemA));
+        qmAntiBot.ReleaseCookieSessionSlot(); // Starts 5000ms cooldown
+
+        int idC = qmAntiBot.AddItem(L"https://x.com/test/status/204", L"CookieCancel", 0, appDir + L"\\Downloads");
+        auto itemC = qmAntiBot.GetItemById(idC);
+        itemC->status = ItemStatus::Downloading;
+        std::atomic<bool> cResult{true};
+        auto cancelStart = std::chrono::steady_clock::now();
+        std::thread waiterC([&]() {
+            cResult = qmAntiBot.AcquireCookieSessionSlot(itemC);
+        });
+        Sleep(80);
+        qmAntiBot.CancelItem(idC);
+        waiterC.join();
+        auto cancelElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancelStart).count();
+        assert(cResult.load() == false);
+        assert(cancelElapsed < 1500); // Woke up cleanly without waiting 5 seconds!
+
+        qmAntiBot.Shutdown();
+        std::wcout << L"[PASS] Default Sequential Concurrency, Cookie Serialization Gate, 5s Cooldown & Instant Cancel\n";
+    }
+
+    std::wcout << L"\nALL 23 UNIT TESTS PASSED SUCCESSFULLY!\n";
     return 0;
 }

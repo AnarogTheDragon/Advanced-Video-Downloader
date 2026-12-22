@@ -19,7 +19,7 @@ void ConfigManager::LoadConfig() {
         m_config.acceptCtrlV = true;
         m_config.autonaming = false;
         m_config.autonameValue = L"video1";
-        m_config.maxConcurrent = 2;
+        m_config.maxConcurrent = 1;
         m_config.autoCheckUpdates = false;
         m_config.queuePaused = false;
         SaveConfig();
@@ -77,10 +77,10 @@ void ConfigManager::LoadConfig() {
     }
     m_config.autonameValue = autoVal;
 
-    // Max Concurrent: must be 1 to 8, reset impossible values to 2
-    int maxConc = GetPrivateProfileIntW(L"Settings", L"MaxConcurrent", 2, m_configPath.c_str());
+    // Max Concurrent: must be 1 to 8, default & reset impossible values to 1 (Sequential)
+    int maxConc = GetPrivateProfileIntW(L"Settings", L"MaxConcurrent", 1, m_configPath.c_str());
     if (maxConc < 1 || maxConc > 8) {
-        maxConc = 2;
+        maxConc = 1;
     }
     m_config.maxConcurrent = maxConc;
 

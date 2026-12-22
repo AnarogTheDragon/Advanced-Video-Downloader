@@ -13,9 +13,10 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 ## Features
 
 ### Native Win32 Queue & Card Interface
-- **Double-Buffered Card List (`CardListView`)**: Crisp, flicker-free download cards displaying title/source URL, colored media format/resolution/bitrate badge (for example `MP4 • 1080p` or `MP3 • 192 kbps`), live progress bar, download speed and ETA, file size, format preset badge, and completion date.
+- **Double-Buffered Card List (`CardListView`)**: Crisp, flicker-free download cards displaying title/source URL (always keeping the file extension like `.mp4` or `.mp3` visible at the end even on long truncated titles), colored media format/resolution/bitrate badge (for example `MP4 • 1080p` or `MP3 • 192 kbps`), live multi-video progress badge (`1/2`, `2/2`) while downloading, dynamically sized progress bar with speed/ETA/fragment stats, exact merged file size on disk, format preset badge, and completion date.
 - **Quick Inline Actions & Context Menu**: One-click **Play** (opens in default media player), **Folder** (highlights file in Explorer), **Rename**, **Copy**, **Info** (full yt-dlp log and diagnostic debug export), **Cancel / Retry**, **Remove** (clears entry from the list while keeping the file on disk), and **Delete** (deletes the file from disk and removes it from the list).
-- **Configurable Concurrency**: Select **1 (Sequential)** up to **4 Parallel** downloads from the UI (`MaxConcurrent` supports `1-8` slots in `config.ini`).
+- **Multi-Video Post & Playlist Auto-Splitting**: Links containing multiple videos (such as multi-video X/Twitter posts, galleries, or playlists) download all items automatically without skipping same-title entries, number shared-title files cleanly starting from 1 (`Title (1).mp4`, `Title (2).mp4`), and split each finished file into its own independent card with individual Play, Folder, Rename, Remove, and Delete controls.
+- **Configurable Concurrency (Sequential Default)**: Defaults to **1 (Sequential)** for anti-bot safety on X/Twitter, Bluesky, and YouTube, with UI options up to **4 Parallel** downloads (`MaxConcurrent` supports `1-8` slots in `config.ini`).
 - **Music-Player Style Pause / Resume Queue**: Toggle **`⏸ Pause Queue`** / **`▶ Resume Queue`** to finish currently active downloads undisturbed while holding queued items until resumed (state persists cleanly across restarts via `QueuePaused`).
 - **Smart Deduplication & Collision-Free Saving**: Skips URLs already active/queued; downloads inside isolated per-job temp folders before atomic collision-free moves (`video (1).mp4`, `video (2).mp4`) so distinct streams never overwrite or falsely skip existing files. Dotted titles and full format extensions are always preserved, and duplicate URLs support safe in-place renaming.
 
@@ -32,10 +33,11 @@ Built in **C++17** directly on native **Win32 / GDI APIs** with zero external UI
 - **Zero-Bloat Portability**: Stores settings and download history locally in `config.ini` and `history.ini` beside `AVD.exe`, and routes temporary fragments and Deno caches into a local `temp/` folder (`DENO_DIR`).
 - **Isolated Child Process Environment**: Builds an isolated Unicode environment block (`PYTHONIOENCODING=utf-8`, `PYTHONUTF8=1`, `DENO_DIR`, prepended component directories) without mutating your system `PATH`.
 - **Windows Path & Filename Defense**: Inspects application and save folders for `MAX_PATH` hazards, trailing dots/spaces, and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`), while preserving normal punctuation (`_`, `.`, `'`, `-`, `( )`, `[ ]`, `&`, `%`, Unicode) in filenames and folders.
-- **Process Tree Quarantine**: Cancelling an item terminates `yt-dlp.exe` along with spawned `deno.exe` / `ffmpeg.exe` child processes cleanly via `taskkill /F /T /PID`.
+- **Windows Job Object Process Quarantine**: Canceling an active download terminates `yt-dlp.exe` along with all spawned child processes (`deno.exe`, `ffmpeg.exe`, PyInstaller workers) immediately via Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, with `System32\taskkill.exe /F /T /PID` fallback), keeping the entry in the list as `Canceled` so you can click **Retry** anytime.
 
 ### Browser Extension & External IPC Integration
-- **`avd://` Protocol & Loopback HTTP Bridge (`127.0.0.1:45890`)**: Registers per-user `HKCU\Software\Classes\avd` (`--unregister-protocol` to remove) and hosts a local loopback HTTP endpoint (`/ping`, `/download`, `OPTIONS` preflight) trusting Chrome (`chrome-extension://`) and Firefox (`moz-extension://`) extension origins with support for `url`, `title`, `format`, and `referer`.
+- **`avd://` Protocol & Loopback HTTP Bridge (`127.0.0.1:45890`)**: Registers per-user `HKCU\Software\Classes\avd` (`--unregister-protocol` to remove) and hosts a local loopback HTTP endpoint (`/ping`, `/download`, `OPTIONS` preflight) strictly trusting Chrome (`chrome-extension://`) and Firefox (`moz-extension://`) extension origins with support for `url`, `title`, `format`, and `referer`.
+- **Guest-First Extension Session Cookies & Anti-Bot Protection**: `/ping` advertises `"cookiesSupported": true`, allowing trusted browser extensions to attach optional session cookies (`cookies` array or Netscape `cookiesTxt`) over localhost `POST /download` JSON only (never accepted over `avd://` URIs or CLI flags). AVD validates and strips malformed/expired cookies, **always tries guest mode first**, and retries **at most once** with a temporary per-job cookie file only if the video fails due to a login/age/NSFW restriction (never on `429` rate limits or network errors). Cookie-authenticated downloads are strictly serialized (1 at a time, holding queued slots) with an automatic **5-second cooldown** between them, and cookies are wiped from memory and deleted from disk immediately after use (never saved to `config.ini`, `history.ini`, or logs).
 
 ### Component Status, Automatic Setup & Self-Update
 - **Status Pills (`AVD`, `yt-dlp`, `Deno`, `FFmpeg`)**: Two-row bottom status bar with live color-coded indicators (**Green** up to date, **Yellow** update available, **Blue** downloading/extracting, **Red** missing). Click any pill to inspect resolved paths, installed vs. latest versions, descriptions, and bounded troubleshooting logs.
@@ -102,10 +104,10 @@ Advanced-Video-Downloader/
 ├── src/
 │   ├── main.cpp              # WinMain, message loop, UI layout, drag-and-drop, Ctrl+V handling
 │   ├── card_list_view.cpp    # Custom double-buffered GDI card list control (AVD_CardListView)
-│   ├── queue_manager.cpp     # Concurrent worker pool, pipe parsing, pause & taskkill cancellation
+│   ├── queue_manager.cpp     # Worker pool, Job Object cancel, multi-video split & 1-shot session retry
 │   ├── dep_checker.cpp       # Component resolver, WinHTTP GitHub checks, async self-updaters
 │   ├── dialogs.cpp           # Rename, Download Info/Debug export & Component Status dialogs
-│   ├── external_ipc.cpp      # Loopback HTTP server (127.0.0.1:45890), avd:// parser & HKCU keys
+│   ├── external_ipc.cpp      # Loopback HTTP server (127.0.0.1:45890), cookie sanitizer & avd:// parser
 │   ├── config.cpp            # Portable config.ini & history.ini serialization
 │   └── utils.cpp             # Path audit (MAX_PATH/DOS checks), sanitization, isolated env blocks
 ├── res/

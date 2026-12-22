@@ -11,7 +11,7 @@ struct AppConfig {
     bool acceptCtrlV = true;     // Auto-queue on Ctrl+V
     bool autonaming = false;     // Autonaming enabled
     std::wstring autonameValue = L"video1"; // Default autoname counter / prefix
-    int maxConcurrent = 2;       // Simultaneous downloads limit
+    int maxConcurrent = 1;       // Simultaneous downloads limit (Default: 1 Sequential for anti-bot safety)
     bool autoCheckUpdates = false; // Auto-check for updates (default: false for security / anti-MITM)
     bool queuePaused = false;    // Queue paused state (persisted across restarts)
 };

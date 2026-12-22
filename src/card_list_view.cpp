@@ -815,6 +815,7 @@ void CardListView::OnPaint(HWND hWnd) {
                 stText = RGB(180, 83, 9);
             }
         } else if (item.status == ItemStatus::Failed) {
+            statusLabel = (item.statusText == L"Missing") ? L"Missing" : L"Failed";
             stBg = RGB(254, 226, 226);
             stBorder = RGB(252, 165, 165);
             stText = RGB(185, 28, 28);
@@ -840,10 +841,30 @@ void CardListView::OnPaint(HWND hWnd) {
         SetTextColor(hdc, stText);
         DrawTextW(hdc, statusLabel.c_str(), -1, &rcStatusBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        // 5. Video Title + Colored Media Metadata Bubble (Format, Resolution / Bitrate)
+        // 5. Video Title + Optional Active Multi-Video Progress Pill + Colored Media Metadata Bubble
         int titleLeft = iconX + 30;
         int maxTopRight = rcStatusBadge.left - 10;
         std::wstring title = item.displayTitle.empty() ? item.url : item.displayTitle;
+        // Completed cards always display the filename with its format extension (e.g. ".mp4")
+        if (item.status == ItemStatus::Completed && !item.finalFilename.empty()) {
+            std::wstring titleExt = Utils::GetFileExtension(title);
+            std::wstring fileExt = Utils::GetFileExtension(item.finalFilename);
+            if ((titleExt.empty() || !Utils::IsKnownMediaExtension(titleExt)) &&
+                !fileExt.empty() && Utils::IsKnownMediaExtension(fileExt)) {
+                title = item.finalFilename;
+            }
+        }
+
+        int partPillW = 0;
+        // Show multi-video progress pill (e.g. "1/2", "777/851") ONLY while actively downloading
+        bool showPartPill = (!item.partLabel.empty() && item.status == ItemStatus::Downloading);
+        if (showPartPill) {
+            SelectObject(hdc, m_hFontBadge);
+            RECT rcPartCalc = { 0, 0, 0, 0 };
+            DrawTextW(hdc, item.partLabel.c_str(), -1, &rcPartCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            partPillW = (int)(rcPartCalc.right - rcPartCalc.left) + 16;
+            if (partPillW > 96) partPillW = 96;
+        }
 
         int metaPillW = 0;
         if (!item.mediaInfo.empty()) {
@@ -858,24 +879,103 @@ void CardListView::OnPaint(HWND hWnd) {
         SetTextColor(hdc, RGB(15, 23, 42));
 
         int availTitleW = maxTopRight - titleLeft;
-        bool drawMetaPill = (metaPillW > 0 && (availTitleW - metaPillW - 10) >= 80);
-        int titleDrawRight = maxTopRight;
-
-        if (drawMetaPill) {
-            RECT rcTitleCalc = { 0, 0, 0, 0 };
-            DrawTextW(hdc, title.c_str(), -1, &rcTitleCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-            int fullTitleW = (int)(rcTitleCalc.right - rcTitleCalc.left);
-            int maxTitleW = availTitleW - metaPillW - 10;
-            int actualTitleW = (std::min)(fullTitleW, maxTitleW);
-            titleDrawRight = titleLeft + actualTitleW;
+        bool drawPartPill = false;
+        bool drawMetaPill = false;
+        int totalPillsSpace = 0;
+        if (partPillW > 0 && metaPillW > 0 && (availTitleW - partPillW - metaPillW - 16) >= 80) {
+            drawPartPill = true;
+            drawMetaPill = true;
+            totalPillsSpace = partPillW + metaPillW + 16;
+        } else if (partPillW > 0 && (availTitleW - partPillW - 10) >= 80) {
+            drawPartPill = true;
+            totalPillsSpace = partPillW + 10;
+        } else if (metaPillW > 0 && (availTitleW - metaPillW - 10) >= 80) {
+            drawMetaPill = true;
+            totalPillsSpace = metaPillW + 10;
         }
 
+        int maxTitleW = (totalPillsSpace > 0) ? (availTitleW - totalPillsSpace) : availTitleW;
+        if (maxTitleW < 40) maxTitleW = 40;
+
+        auto measureTextW = [&](const std::wstring& s) -> int {
+            RECT rcCalc = { 0, 0, 0, 0 };
+            DrawTextW(hdc, s.c_str(), -1, &rcCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            return (int)(rcCalc.right - rcCalc.left);
+        };
+
+        std::wstring renderedTitle = title;
+        int renderedTitleW = measureTextW(renderedTitle);
+        bool useNativeEllipsis = true;
+
+        // If a long filename overflows, truncate only the stem and always keep its extension (e.g. ".mp4") at the end
+        if (renderedTitleW > maxTitleW) {
+            std::wstring ext = Utils::GetFileExtension(title);
+            if (!ext.empty() && Utils::IsKnownMediaExtension(ext) && title.size() > ext.size() + 1) {
+                std::wstring stem = title.substr(0, title.size() - ext.size());
+                size_t lo = 0;
+                size_t hi = stem.size();
+                std::wstring bestFit;
+                int bestW = 0;
+
+                while (lo <= hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    size_t cut = mid;
+                    // Avoid splitting a UTF-16 surrogate pair (e.g. emoji)
+                    if (cut > 0 && cut < stem.size() && stem[cut - 1] >= 0xD800 && stem[cut - 1] <= 0xDBFF) {
+                        cut--;
+                    }
+                    std::wstring prefix = stem.substr(0, cut);
+                    while (!prefix.empty() && (prefix.back() == L' ' || prefix.back() == L'.')) {
+                        prefix.pop_back();
+                    }
+                    std::wstring cand = prefix + L"\x2026" + ext;
+                    int w = measureTextW(cand);
+                    if (w <= maxTitleW) {
+                        bestFit = cand;
+                        bestW = w;
+                        lo = mid + 1;
+                    } else {
+                        if (mid == 0) break;
+                        hi = mid - 1;
+                    }
+                }
+
+                if (!bestFit.empty()) {
+                    renderedTitle = bestFit;
+                    renderedTitleW = bestW;
+                    useNativeEllipsis = false;
+                }
+            }
+        }
+
+        int actualTitleW = (std::min)(renderedTitleW, maxTitleW);
+        int titleDrawRight = (totalPillsSpace > 0) ? (titleLeft + actualTitleW) : maxTopRight;
+
         RECT rcTitle = { titleLeft, rcCard.top + 10, titleDrawRight, rcCard.top + 28 };
-        DrawTextW(hdc, title.c_str(), -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        UINT titleFlags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | (useNativeEllipsis ? DT_END_ELLIPSIS : 0);
+        DrawTextW(hdc, renderedTitle.c_str(), -1, &rcTitle, titleFlags);
+
+        int nextPillLeft = titleDrawRight + 10;
+        if (drawPartPill) {
+            RECT rcPartBadge = { nextPillLeft, rcCard.top + 9, nextPillLeft + partPillW, rcCard.top + 27 };
+            HBRUSH hPartBrush = CreateSolidBrush(RGB(240, 253, 250));
+            HPEN hPartPen = CreatePen(PS_SOLID, 1, RGB(153, 246, 228));
+            SelectObject(hdc, hPartBrush);
+            SelectObject(hdc, hPartPen);
+            RoundRect(hdc, rcPartBadge.left, rcPartBadge.top, rcPartBadge.right, rcPartBadge.bottom, 8, 8);
+            SelectObject(hdc, hOldBrush);
+            SelectObject(hdc, hOldPen);
+            DeleteObject(hPartBrush);
+            DeleteObject(hPartPen);
+
+            SelectObject(hdc, m_hFontBadge);
+            SetTextColor(hdc, RGB(15, 118, 110));
+            DrawTextW(hdc, item.partLabel.c_str(), -1, &rcPartBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            nextPillLeft = rcPartBadge.right + 6;
+        }
 
         if (drawMetaPill) {
-            int pillLeft = titleDrawRight + 10;
-            RECT rcMetaBadge = { pillLeft, rcCard.top + 9, pillLeft + metaPillW, rcCard.top + 27 };
+            RECT rcMetaBadge = { nextPillLeft, rcCard.top + 9, nextPillLeft + metaPillW, rcCard.top + 27 };
             COLORREF mBg = isAudioItem ? RGB(254, 243, 199) : RGB(238, 242, 255);
             COLORREF mBorder = isAudioItem ? RGB(252, 211, 77) : RGB(165, 180, 252);
             COLORREF mText = isAudioItem ? RGB(146, 64, 14) : RGB(55, 48, 163);
@@ -951,7 +1051,15 @@ void CardListView::OnPaint(HWND hWnd) {
         } else if (item.status == ItemStatus::Failed) {
             SelectObject(hdc, m_hFontSub);
             SetTextColor(hdc, RGB(220, 38, 38));
-            std::wstring failText = L"⚠ " + (item.statusText == L"Missing" ? L"File not found on disk (moved or deleted outside AVD)" : item.statusText);
+            std::wstring errDetail;
+            if (item.statusText == L"Missing") {
+                errDetail = L"File not found on disk (moved or deleted outside AVD)";
+            } else if (!item.errorReason.empty()) {
+                errDetail = item.errorReason;
+            } else {
+                errDetail = item.statusText;
+            }
+            std::wstring failText = L"⚠ " + errDetail;
             RECT rcSub = { rcCard.left + 14, rcCard.top + 33, rcCard.right - 14, rcCard.top + 51 };
             DrawTextW(hdc, failText.c_str(), -1, &rcSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else if (item.status == ItemStatus::Queued) {

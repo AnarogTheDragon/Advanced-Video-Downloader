@@ -14,6 +14,7 @@
 #include <cctype>
 #include <sstream>
 #include <algorithm>
+#include <ctime>
 
 namespace {
 
@@ -309,7 +310,176 @@ void ParseQueryStringIntoRequest(const std::wstring& query, ExternalDownloadRequ
     }
 }
 
-bool ExtractRequestFromJsonObject(const JsonVal& obj, int defaultFormat, const std::wstring& defaultReferer, ExternalDownloadRequest& outReq) {
+bool IsSafeCookieToken(const std::string& s, size_t maxLen, bool allowEmpty) {
+    if (s.empty()) return allowEmpty;
+    if (s.size() > maxLen) return false;
+    for (unsigned char c : s) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == '\0' || c < 0x20 || c == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsValidCookieDomain(const std::string& domain) {
+    if (!IsSafeCookieToken(domain, 255, false)) return false;
+    if (domain.find('.') == std::string::npos) return false;
+    for (unsigned char c : domain) {
+        if (c == ' ' || c == '/' || c == '\\' || c == ':' || c == '?' || c == '#' || c == ';' || c == ',') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsValidCookiePath(const std::string& path) {
+    if (!IsSafeCookieToken(path, 512, false)) return false;
+    return path[0] == '/';
+}
+
+std::string NormalizeJsonCookiesArray(const JsonVal& arrVal, int* outValidCount, int* outExpiredCount, int64_t nowEpoch) {
+    if (outValidCount) *outValidCount = 0;
+    if (outExpiredCount) *outExpiredCount = 0;
+    if (arrVal.type != JsonVal::Array) return "";
+
+    if (nowEpoch <= 0) {
+        nowEpoch = (int64_t)std::time(nullptr);
+    }
+
+    static const int kMaxCookies = 200;
+    static const size_t kMaxBytes = 131072; // 128 KB cap
+
+    std::string out = "# Netscape HTTP Cookie File\n";
+    int validCount = 0;
+    int expiredCount = 0;
+
+    for (const auto& elem : arrVal.arrVal) {
+        if (validCount >= kMaxCookies) break;
+        if (elem.type != JsonVal::Object) continue;
+
+        const JsonVal* pDomain = elem.Find("domain");
+        const JsonVal* pName = elem.Find("name");
+        const JsonVal* pValue = elem.Find("value");
+        if (!pDomain || pDomain->type != JsonVal::String) continue;
+        if (!pName || pName->type != JsonVal::String) continue;
+        if (!pValue || pValue->type != JsonVal::String) continue;
+
+        std::string domain = pDomain->strVal;
+        std::string name = pName->strVal;
+        std::string value = pValue->strVal;
+
+        if (!IsValidCookieDomain(domain)) continue;
+        if (!IsSafeCookieToken(name, 256, false)) continue;
+        if (!IsSafeCookieToken(value, 8192, true)) continue;
+
+        std::string path = "/";
+        const JsonVal* pPath = elem.Find("path");
+        if (pPath && pPath->type == JsonVal::String && !pPath->strVal.empty()) {
+            if (!IsValidCookiePath(pPath->strVal)) continue;
+            path = pPath->strVal;
+        }
+
+        bool includeSubdomains = (!domain.empty() && domain[0] == '.');
+        const JsonVal* pHostOnly = elem.Find("hostOnly");
+        if (pHostOnly && pHostOnly->type == JsonVal::Bool) {
+            includeSubdomains = !pHostOnly->boolVal;
+            if (includeSubdomains && domain[0] != '.') {
+                domain = "." + domain;
+            }
+        }
+
+        bool secure = false;
+        const JsonVal* pSecure = elem.Find("secure");
+        if (pSecure && pSecure->type == JsonVal::Bool) {
+            secure = pSecure->boolVal;
+        }
+
+        int64_t expires = 0;
+        const JsonVal* pExp = elem.Find("expirationDate");
+        if (!pExp) pExp = elem.Find("expires");
+        if (pExp && pExp->type == JsonVal::Number) {
+            if (pExp->numVal < 0.0) {
+                expiredCount++;
+                continue;
+            }
+            expires = (int64_t)pExp->numVal;
+            // Handle accidental millisecond epoch values from JS Date.now()
+            if (expires > 100000000000LL) {
+                expires /= 1000;
+            }
+            if (expires > 0 && expires < nowEpoch) {
+                expiredCount++;
+                continue;
+            }
+        } else if (pExp && pExp->type == JsonVal::String && !pExp->strVal.empty()) {
+            try {
+                double d = std::stod(pExp->strVal);
+                if (d < 0.0) {
+                    expiredCount++;
+                    continue;
+                }
+                expires = (int64_t)d;
+                if (expires > 100000000000LL) expires /= 1000;
+                if (expires > 0 && expires < nowEpoch) {
+                    expiredCount++;
+                    continue;
+                }
+            } catch (...) {
+                continue;
+            }
+        }
+
+        std::string line = domain + "\t" + (includeSubdomains ? "TRUE" : "FALSE") + "\t"
+                         + path + "\t" + (secure ? "TRUE" : "FALSE") + "\t"
+                         + std::to_string(expires) + "\t" + name + "\t" + value + "\n";
+        if (out.size() + line.size() > kMaxBytes) break;
+        out += line;
+        validCount++;
+    }
+
+    if (outValidCount) *outValidCount = validCount;
+    if (outExpiredCount) *outExpiredCount = expiredCount;
+    return (validCount > 0) ? out : "";
+}
+
+void ExtractCookiesFromJsonObject(const JsonVal& obj, const std::string& defaultCookies, bool defaultHadInvalid, std::string& outCookies, bool& outHadInvalid) {
+    outCookies = defaultCookies;
+    outHadInvalid = defaultHadInvalid;
+
+    const JsonVal* pCookies = obj.Find("cookies");
+    if (!pCookies) pCookies = obj.Find("cookiesTxt");
+    if (!pCookies) pCookies = obj.Find("sessionCookies");
+    if (!pCookies || pCookies->type == JsonVal::Null) {
+        return;
+    }
+
+    int validCnt = 0;
+    int expCnt = 0;
+    if (pCookies->type == JsonVal::Array) {
+        if (pCookies->arrVal.empty()) {
+            outCookies.clear();
+            return;
+        }
+        std::string norm = NormalizeJsonCookiesArray(*pCookies, &validCnt, &expCnt, 0);
+        outCookies = norm;
+        outHadInvalid = (validCnt == 0);
+    } else if (pCookies->type == JsonVal::String) {
+        std::string trimmed = pCookies->strVal;
+        size_t first = trimmed.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            outCookies.clear();
+            return;
+        }
+        std::string norm = ExternalIPC::NormalizeNetscapeCookies(trimmed, &validCnt, &expCnt, 0);
+        outCookies = norm;
+        outHadInvalid = (validCnt == 0);
+    } else {
+        outCookies.clear();
+        outHadInvalid = true;
+    }
+}
+
+bool ExtractRequestFromJsonObject(const JsonVal& obj, int defaultFormat, const std::wstring& defaultReferer, const std::string& defaultCookies, bool defaultHadInvalidCookies, ExternalDownloadRequest& outReq) {
     const JsonVal* pUrl = obj.Find("url");
     if (!pUrl) pUrl = obj.Find("u");
     if (!pUrl) pUrl = obj.Find("link");
@@ -321,6 +491,7 @@ bool ExtractRequestFromJsonObject(const JsonVal& obj, int defaultFormat, const s
     outReq.url = cleanUrl;
     outReq.formatCode = defaultFormat;
     outReq.referer = defaultReferer;
+    ExtractCookiesFromJsonObject(obj, defaultCookies, defaultHadInvalidCookies, outReq.cookiesNetscape, outReq.hadInvalidOrExpiredCookies);
 
     const JsonVal* pTitle = obj.Find("title");
     if (!pTitle) pTitle = obj.Find("name");
@@ -582,7 +753,7 @@ bool ParseDownloadJson(const std::string& jsonBody, std::vector<ExternalDownload
                 }
             } else if (elem.type == JsonVal::Object) {
                 ExternalDownloadRequest req;
-                if (ExtractRequestFromJsonObject(elem, -1, L"", req)) {
+                if (ExtractRequestFromJsonObject(elem, -1, L"", "", false, req)) {
                     outRequests.push_back(std::move(req));
                 }
             }
@@ -610,13 +781,17 @@ bool ParseDownloadJson(const std::string& jsonBody, std::vector<ExternalDownload
         defaultRef = Utils::ValidateAndSanitizeUrl(Utf8ToWide(pRef->strVal));
     }
 
+    std::string defaultCookies;
+    bool defaultHadInvalidCookies = false;
+    ExtractCookiesFromJsonObject(root, "", false, defaultCookies, defaultHadInvalidCookies);
+
     // Batch object arrays ("urls" or "items")
     const JsonVal* pItems = root.Find("items");
     if (pItems && pItems->type == JsonVal::Array) {
         for (const auto& elem : pItems->arrVal) {
             if (elem.type == JsonVal::Object) {
                 ExternalDownloadRequest req;
-                if (ExtractRequestFromJsonObject(elem, defaultFmt, defaultRef, req)) {
+                if (ExtractRequestFromJsonObject(elem, defaultFmt, defaultRef, defaultCookies, defaultHadInvalidCookies, req)) {
                     outRequests.push_back(std::move(req));
                 }
             } else if (elem.type == JsonVal::String) {
@@ -626,6 +801,8 @@ bool ParseDownloadJson(const std::string& jsonBody, std::vector<ExternalDownload
                     req.url = u;
                     req.formatCode = defaultFmt;
                     req.referer = defaultRef;
+                    req.cookiesNetscape = defaultCookies;
+                    req.hadInvalidOrExpiredCookies = defaultHadInvalidCookies;
                     outRequests.push_back(std::move(req));
                 }
             }
@@ -642,6 +819,8 @@ bool ParseDownloadJson(const std::string& jsonBody, std::vector<ExternalDownload
                     req.url = u;
                     req.formatCode = defaultFmt;
                     req.referer = defaultRef;
+                    req.cookiesNetscape = defaultCookies;
+                    req.hadInvalidOrExpiredCookies = defaultHadInvalidCookies;
                     outRequests.push_back(std::move(req));
                 }
             }
@@ -650,7 +829,7 @@ bool ParseDownloadJson(const std::string& jsonBody, std::vector<ExternalDownload
 
     // Single URL fields on root object
     ExternalDownloadRequest single;
-    if (ExtractRequestFromJsonObject(root, defaultFmt, defaultRef, single)) {
+    if (ExtractRequestFromJsonObject(root, defaultFmt, defaultRef, defaultCookies, defaultHadInvalidCookies, single)) {
         outRequests.push_back(std::move(single));
     }
 
@@ -728,6 +907,107 @@ bool IsAllowedHttpOrigin(const std::string& originHeader) {
         return true;
     }
     return false; // Block all untrusted web/null/local origins from triggering downloads
+}
+
+std::string NormalizeNetscapeCookies(const std::string& rawNetscape, int* outValidCount, int* outExpiredCount, int64_t nowEpoch) {
+    if (outValidCount) *outValidCount = 0;
+    if (outExpiredCount) *outExpiredCount = 0;
+    if (rawNetscape.empty()) return "";
+
+    if (nowEpoch <= 0) {
+        nowEpoch = (int64_t)std::time(nullptr);
+    }
+
+    static const int kMaxCookies = 200;
+    static const size_t kMaxBytes = 131072; // 128 KB cap
+
+    std::string out = "# Netscape HTTP Cookie File\n";
+    int validCount = 0;
+    int expiredCount = 0;
+
+    std::istringstream iss(rawNetscape);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (validCount >= kMaxCookies) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+
+        // Support curl/Netscape "#HttpOnly_" prefix by stripping it cleanly to domain column
+        if (line.compare(0, 10, "#HttpOnly_") == 0) {
+            line = line.substr(10);
+        } else if (line[0] == '#') {
+            continue;
+        }
+
+        // Exact 7 tab-separated columns: domain, includeSubdomains, path, secure, expires, name, value
+        std::vector<std::string> cols;
+        size_t start = 0;
+        for (int c = 0; c < 6; ++c) {
+            size_t tab = line.find('\t', start);
+            if (tab == std::string::npos) break;
+            cols.push_back(line.substr(start, tab - start));
+            start = tab + 1;
+        }
+        if (cols.size() != 6) continue;
+        cols.push_back(line.substr(start)); // value (may be empty)
+
+        const std::string& domain = cols[0];
+        std::string subFlag = cols[1];
+        const std::string& path = cols[2];
+        std::string secFlag = cols[3];
+        const std::string& expStr = cols[4];
+        const std::string& name = cols[5];
+        const std::string& value = cols[6];
+
+        if (!IsValidCookieDomain(domain)) continue;
+        if (!IsValidCookiePath(path)) continue;
+        if (!IsSafeCookieToken(name, 256, false)) continue;
+        if (!IsSafeCookieToken(value, 8192, true)) continue;
+
+        for (char& ch : subFlag) ch = (char)toupper((unsigned char)ch);
+        for (char& ch : secFlag) ch = (char)toupper((unsigned char)ch);
+        if ((subFlag != "TRUE" && subFlag != "FALSE") || (secFlag != "TRUE" && secFlag != "FALSE")) {
+            continue;
+        }
+
+        int64_t expires = 0;
+        if (!expStr.empty()) {
+            bool allDigits = true;
+            size_t dStart = (expStr[0] == '-') ? 1 : 0;
+            if (dStart >= expStr.size()) allDigits = false;
+            for (size_t i = dStart; i < expStr.size(); ++i) {
+                if (!isdigit((unsigned char)expStr[i])) {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (!allDigits) continue;
+            try {
+                expires = std::stoll(expStr);
+            } catch (...) {
+                continue;
+            }
+            if (expires < 0) {
+                expiredCount++;
+                continue;
+            }
+            if (expires > 100000000000LL) expires /= 1000;
+            if (expires > 0 && expires < nowEpoch) {
+                expiredCount++;
+                continue;
+            }
+        }
+
+        std::string cleanLine = domain + "\t" + subFlag + "\t" + path + "\t" + secFlag + "\t"
+                              + std::to_string(expires) + "\t" + name + "\t" + value + "\n";
+        if (out.size() + cleanLine.size() > kMaxBytes) break;
+        out += cleanLine;
+        validCount++;
+    }
+
+    if (outValidCount) *outValidCount = validCount;
+    if (outExpiredCount) *outExpiredCount = expiredCount;
+    return (validCount > 0) ? out : "";
 }
 
 } // namespace ExternalIPC
@@ -980,7 +1260,8 @@ void ExternalHttpServer::HandleClient(uintptr_t clientSocket) {
              << ",\"queued\":" << queued
              << ",\"completed\":" << completed
              << ",\"port\":" << m_port
-             << ",\"protocol\":\"avd://\"}";
+             << ",\"protocol\":\"avd://\""
+             << ",\"cookiesSupported\":true}";
         SendHttpResponse(sock, 200, "OK", origin, json.str());
         closesocket(sock);
         return;

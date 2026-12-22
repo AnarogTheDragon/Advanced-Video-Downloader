@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <thread>
 #include <atomic>
+#include <chrono>
 
 #include "config.h"
 
@@ -34,6 +35,7 @@ struct QueueItemSnapshot {
     std::wstring formatStr;
     int formatCode = 0;
     std::wstring mediaInfo;      // e.g. "MP4 • 1080p" or "MP3 • 192 kbps"
+    std::wstring partLabel;      // Optional multi-video badge (e.g. "1/2", "2/2")
     bool isAudioOnly = false;
     std::wstring saveDirectory;
     std::wstring sizeStr = L"-";
@@ -54,10 +56,17 @@ struct QueueItem {
     std::wstring finalFilename;  // Actual file on disk with extension
     std::wstring fullPath;       // Absolute path in final saveDirectory
     std::wstring stagedPath;     // Intermediate staged path inside temp\job_<id> while downloading
+    std::vector<std::wstring> stagedFiles; // Ordered staged files emitted by yt-dlp for multi-video posts/playlists
     std::wstring referer;        // Optional HTTP referer passed by external integration
+    std::string sessionCookiesNetscape; // Validated Netscape cookies (strictly in-memory; used at most once on restricted retry)
+    bool hadInvalidOrExpiredCookies = false; // Extension sent cookies but all were malformed/expired
+    bool cookieRetryAttempted = false; // Hard 1-shot safety guard: never retry with session cookies more than once
     std::wstring formatStr;      // "Auto", "MP4", "MP3", "Audio"
     int formatCode = 0;          // 0 = Auto, 1 = MP4, 2 = MP3, 3 = Audio
     std::wstring mediaInfo;      // Container + resolution/bitrate badge (e.g. "MP4 • 1080p", "MP3 • 192 kbps")
+    std::wstring partLabel;      // Optional multi-video badge (e.g. "1/2", "2/2")
+    int playlistIndex = 0;       // Live current item index for multi-video downloads
+    int playlistCount = 0;       // Live total item count for multi-video downloads
     bool isAudioOnly = false;
     std::wstring saveDirectory;
     std::wstring sizeStr = L"-";
@@ -86,7 +95,7 @@ public:
     int GetMaxConcurrent() const;
 
     // Queue manipulation
-    int AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer = L"");
+    int AddItem(const std::wstring& url, const std::wstring& customFilename, int formatCode, const std::wstring& saveDir, const std::wstring& referer = L"", const std::string& sessionCookiesNetscape = "", bool hadInvalidOrExpiredCookies = false);
     void CancelItem(int itemId);
     bool RetryItem(int itemId);
     bool DeleteItem(int itemId, bool deleteFileFromDisk);
@@ -120,14 +129,40 @@ public:
     bool AreComponentsReady() const;
     int GetActiveCount();
 
-    // Media metadata formatting helpers (unit-testable)
+    // Anti-bot protection for cookie-authenticated downloads (strict 1-at-a-time + cooldown)
+    void SetCookieCooldownMs(int cooldownMs);
+    int GetCookieCooldownMs() const;
+    bool IsCookieDownloadActive() const;
+    bool AcquireCookieSessionSlot(const std::shared_ptr<QueueItem>& item);
+    void ReleaseCookieSessionSlot();
+
+    // Media metadata & multi-video helpers (unit-testable)
     static std::wstring FormatMediaInfoBadge(const std::wstring& ext, int width, int height, const std::wstring& resolutionHint, double audioBitrateKbps, bool isAudioOnly);
     static bool ParseYtDlpMetaLine(const std::wstring& payload, int formatCode, std::wstring& outMediaInfo, bool& outIsAudioOnly);
     static bool ProbeFileMediaInfo(const std::wstring& filePath, int formatCode, const std::wstring& appDir, std::wstring& outMediaInfo, bool& outIsAudioOnly);
+    static std::wstring StripStagingAutonumberPrefix(const std::wstring& filename);
+    static std::vector<std::wstring> BuildMultiFilePreferredNames(const std::vector<std::wstring>& stagedFilenames, const std::wstring& safeCustomBase, int formatCode);
+    static std::wstring FormatYtDlpErrorReason(const std::wstring& errorLine);
+    static bool IsAuthOrRestrictionFailure(const std::wstring& logOutput, const std::wstring& errorReason);
+
+    // Finalizes 1 or more staged files for a completed job, moving them collision-free and splitting extra videos into adjacent cards
+    bool FinalizeJobFiles(int itemId, const std::vector<std::wstring>& stagedPaths, const std::wstring& safeCustomBase, const std::wstring& saveDir, const std::wstring& appDir, int* outExtraCardsCreated = nullptr, DWORD* outSysError = nullptr);
 
 private:
+    struct YtDlpAttemptResult {
+        bool pipeError = false;
+        bool launchError = false;
+        bool cancelled = false;
+        DWORD exitCode = 1;
+        std::wstring stagedCandidate;
+        std::vector<std::wstring> recordedStagedFiles;
+        std::wstring errorReason;
+        std::wstring logOutput;
+    };
+
     static QueueItemSnapshot MakeSnapshotLocked(const QueueItem& item);
     static void TerminateProcessTreeExternal(DWORD pid, HANDLE hDupProcess, HANDLE hDupJob);
+    YtDlpAttemptResult RunYtDlpAttempt(const std::shared_ptr<QueueItem>& item, const std::wstring& cmdLine, const std::vector<wchar_t>& envBlock, const std::wstring& appDir);
     void WorkerThread(std::shared_ptr<QueueItem> item);
     void ParseWorkerLine(const std::wstring& line, std::shared_ptr<QueueItem> item);
     void CleanOrphanedTempFiles();
@@ -136,7 +171,7 @@ private:
 
     HWND m_notifyHwnd = NULL;
     std::wstring m_appDir;
-    int m_maxConcurrent = 2;
+    int m_maxConcurrent = 1;
     int m_nextId = 0;
     bool m_isPaused = false;
     bool m_componentsReady = true;
@@ -144,7 +179,11 @@ private:
 
     mutable std::mutex m_mutex;
     std::condition_variable m_workerCv;
+    std::condition_variable m_cookieCv;
     int m_activeWorkers = 0;
+    bool m_cookieDownloadActive = false;
+    int m_cookieCooldownMs = 5000; // 5-second anti-bot cooldown between cookie-authenticated downloads
+    std::chrono::steady_clock::time_point m_nextCookieAllowedTime = std::chrono::steady_clock::time_point::min();
     std::vector<std::shared_ptr<QueueItem>> m_items;
     std::vector<std::wstring> m_reservedDestPaths;
 };

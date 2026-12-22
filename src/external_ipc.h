@@ -21,6 +21,8 @@ struct ExternalDownloadRequest {
     std::wstring title;
     std::wstring referer;
     int formatCode = -1; // -1 = keep AVD's selected UI format, 0=Auto, 1=MP4, 2=MP3, 3=Audio
+    std::string cookiesNetscape;       // Validated Netscape cookies.txt payload (strictly in-memory, HTTP bridge only)
+    bool hadInvalidOrExpiredCookies = false; // True if caller supplied cookies but all were malformed/expired
 };
 
 struct ExternalQueueResult {
@@ -68,6 +70,10 @@ namespace ExternalIPC {
     // Validates HTTP Origin header for 127.0.0.1 loopback IPC:
     // matches Chrome (^chrome-extension://[a-p]{32}$) or Firefox (^moz-extension://UUID$) case-insensitively.
     bool IsAllowedHttpOrigin(const std::string& originHeader);
+
+    // Validates and normalizes Netscape cookies.txt text, filtering out malformed lines and expired cookies.
+    // Returns normalized "# Netscape HTTP Cookie File\n..." string (empty if zero valid cookies remain).
+    std::string NormalizeNetscapeCookies(const std::string& rawNetscape, int* outValidCount = nullptr, int* outExpiredCount = nullptr, int64_t nowEpoch = 0);
 
 } // namespace ExternalIPC
 

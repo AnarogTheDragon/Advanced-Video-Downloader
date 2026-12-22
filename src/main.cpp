@@ -629,8 +629,9 @@ void CreateControls(HWND hWnd) {
 
     AddControlTooltip(g_hTooltip, g_hComboConcurrent,
         L"Parallel / Simultaneous Downloads\n"
-        L"• 1 (Sequential): Safest mode for YouTube and Twitter. Avoids anti-bot rate-limits and SABR bandwidth throttling.\n"
-        L"• 2 to 4 Parallel: Faster downloads for multiple items on non-throttling servers.");
+        L"• 1 (Sequential - Default): Safest mode for X/Twitter, Bluesky, and YouTube. Avoids anti-bot rate limits and throttling.\n"
+        L"• 2 to 4 Parallel: Faster downloads for public links on non-throttling servers.\n\n"
+        L"Anti-bot protection: Downloads using browser session cookies are always automatically limited to 1 at a time with a 5-second cooldown between them.");
 
     // ==========================================
     // ROW 3: Save Folder
@@ -936,7 +937,13 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
                     desiredName = Utils::SanitizeFilename(autonameVal);
                     autonameVal = Utils::IncrementAutoname(autonameVal);
                 } else if (!req.title.empty()) {
-                    desiredName = Utils::SanitizeFilename(req.title);
+                    // Preserve numbered multi-video filenames like "Title (1).mp4" instead of renaming them
+                    std::wstring candBase = Utils::SanitizeFilename(req.title);
+                    std::wstring numberedPrefix = candBase + L" (";
+                    if (existing.finalFilename.size() <= numberedPrefix.size() ||
+                        _wcsnicmp(existing.finalFilename.c_str(), numberedPrefix.c_str(), numberedPrefix.size()) != 0) {
+                        desiredName = candBase;
+                    }
                 }
 
                 std::wstring updatedFullPath;
@@ -1007,7 +1014,7 @@ ExternalQueueResult EnqueueDownloadRequests(const std::vector<ExternalDownloadRe
         }
 
         int effectiveFormat = (req.formatCode >= 0 && req.formatCode <= 3) ? req.formatCode : uiFormatCode;
-        g_queueMgr.AddItem(url, customName, effectiveFormat, saveFolder, req.referer);
+        g_queueMgr.AddItem(url, customName, effectiveFormat, saveFolder, req.referer, req.cookiesNetscape, req.hadInvalidOrExpiredCookies);
         result.queuedCount++;
     }
 
@@ -1784,7 +1791,12 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_AVD_ITEM_FINISHED: {
             int itemId = (int)wParam;
-            UpdateListViewRow(itemId);
+            int extraCards = (int)lParam;
+            if (extraCards > 0) {
+                g_cardListView.Refresh();
+            } else {
+                UpdateListViewRow(itemId);
+            }
             SyncHistoryFile();
             UpdateSummaryBar();
             return 0;
